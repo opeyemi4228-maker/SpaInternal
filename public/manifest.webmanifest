@@ -1,0 +1,1 @@
+{ "name": "Rejuvenating Spa Operations", "short_name": "Spa Ops", "start_url": "/", "display": "standalone", "background_color": "#f6f3ee", "theme_color": "#1d4a42", "icons": [{ "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml" }] }

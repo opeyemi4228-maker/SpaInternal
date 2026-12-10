@@ -1,0 +1,36 @@
+export const ROLES = {
+  owner: { label: 'Owner', desc: 'Everything: settings, pricing, finance, users' },
+  manager: { label: 'Spa Manager', desc: 'Schedules, approvals, inventory, reports' },
+  frontdesk: { label: 'Front Desk', desc: 'Bookings, check-in/out, payments, inbox' },
+  therapist: { label: 'Therapist', desc: 'Own schedule, own clients, own earnings' },
+  attendant: { label: 'Spa Attendant', desc: 'Rooms, wet-area checks, checklists' },
+  inventory: { label: 'Inventory Officer', desc: 'Stock, purchase orders, deliveries' },
+  accountant: { label: 'Accountant', desc: 'Read-only finance, reports, exports' },
+};
+
+/** Section 4.2 permission matrix. full | view | own | none */
+const M = {
+  calendar:     { owner: 'full', manager: 'full', frontdesk: 'full', therapist: 'own', attendant: 'view', inventory: 'none', accountant: 'view' },
+  bookings:     { owner: 'full', manager: 'full', frontdesk: 'full', therapist: 'none', attendant: 'none', inventory: 'none', accountant: 'none' },
+  clients:      { owner: 'full', manager: 'full', frontdesk: 'full', therapist: 'own', attendant: 'none', inventory: 'none', accountant: 'none' },
+  health:       { owner: 'full', manager: 'full', frontdesk: 'flags', therapist: 'own', attendant: 'none', inventory: 'none', accountant: 'none' },
+  payments:     { owner: 'full', manager: 'full', frontdesk: 'full', therapist: 'none', attendant: 'none', inventory: 'none', accountant: 'none' },
+  approve:      { owner: 'full', manager: 'full', frontdesk: 'none', therapist: 'none', attendant: 'none', inventory: 'none', accountant: 'none' },
+  prices:       { owner: 'full', manager: 'own', frontdesk: 'none', therapist: 'none', attendant: 'none', inventory: 'none', accountant: 'none' },
+  catalog:      { owner: 'full', manager: 'full', frontdesk: 'view', therapist: 'view', attendant: 'none', inventory: 'none', accountant: 'view' },
+  rosters:      { owner: 'full', manager: 'full', frontdesk: 'view', therapist: 'own', attendant: 'own', inventory: 'none', accountant: 'none' },
+  commissions:  { owner: 'full', manager: 'full', frontdesk: 'none', therapist: 'own', attendant: 'none', inventory: 'none', accountant: 'view' },
+  inventory:    { owner: 'full', manager: 'full', frontdesk: 'none', therapist: 'none', attendant: 'none', inventory: 'full', accountant: 'view' },
+  rooms:        { owner: 'full', manager: 'full', frontdesk: 'view', therapist: 'own', attendant: 'full', inventory: 'none', accountant: 'none' },
+  finance:      { owner: 'full', manager: 'full', frontdesk: 'none', therapist: 'none', attendant: 'none', inventory: 'none', accountant: 'full' },
+  settings:     { owner: 'full', manager: 'none', frontdesk: 'none', therapist: 'none', attendant: 'none', inventory: 'none', accountant: 'none' },
+  audit:        { owner: 'full', manager: 'view', frontdesk: 'none', therapist: 'none', attendant: 'none', inventory: 'none', accountant: 'view' },
+  inbox:        { owner: 'full', manager: 'full', frontdesk: 'full', therapist: 'none', attendant: 'none', inventory: 'none', accountant: 'none' },
+  orders:       { owner: 'full', manager: 'full', frontdesk: 'full', therapist: 'none', attendant: 'none', inventory: 'full', accountant: 'view' },
+  memberships:  { owner: 'full', manager: 'full', frontdesk: 'full', therapist: 'none', attendant: 'none', inventory: 'none', accountant: 'view' },
+  marketing:    { owner: 'full', manager: 'full', frontdesk: 'view', therapist: 'none', attendant: 'none', inventory: 'none', accountant: 'none' },
+};
+
+export const access = (role, cap) => M[cap]?.[role] ?? 'none';
+export const can = (role, cap) => access(role, cap) !== 'none';
+export const canEdit = (role, cap) => ['full', 'own'].includes(access(role, cap));

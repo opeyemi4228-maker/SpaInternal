@@ -1,0 +1,847 @@
+/**
+ * Domain actions — the only way data changes.
+ *
+ * The same file runs in the browser (for previews like bill totals) and on the server, which is
+ * the authority: it checks permissions, verifies manager PINs, runs the action against the
+ * database state inside one synchronous step (so two people can never take the same slot), and
+ * broadcasts the change to every open screen.
+ *
+ * Each action: { cap, edit?, check?(s, user, args) -> error | null, approval?(s, user, args) -> reason | null, run(s, h, args) }
+ *   h = { user, now, audit(action, entity, before, after), approvedBy, hashSecret?, revokeSessions? }
+ *   Return { abort: true, error } to reject without saving anything.
+ */
+import { nowTs } from '../lib/clock.js';
+import { validate, findSlots, shiftRecord } from '../lib/availability.js';
+import { uid, fmtTime, naira, addDays, diffDays, isoDate } from '../lib/format.js';
+import { access, can } from '../lib/permissions.js';
+
+const fail = (error) => ({ abort: true, error });
+const byId = (arr, id) => arr.find((x) => x.id === id);
+const staffName = (s, id) => byId(s.staff, id)?.name ?? '—';
+const first = (name = '') => name.split(' ')[0];
+const nextRef = (s) => `RS-${Math.max(4100, ...s.bookings.map((b) => Number(b.ref.slice(3)) || 0)) + 1}`;
+const isManager = (u) => u.role === 'owner' || u.role === 'manager';
+
+export function logMessage(s, client, channel, text) {
+  if (!client) return;
+  (s.messageLog ||= []).unshift({ id: uid('ml'), clientId: client.id, channel, text, ts: nowTs(), dir: 'out' });
+  if (s.messageLog.length > 2000) s.messageLog.length = 2000;
+}
+
+/* ====================================================================
+   Bookings
+   ==================================================================== */
+export function createBooking(s, h, p) {
+  const v = validate(s, p);
+  if (!v.ok) return { abort: true, error: v.errors[0], errors: v.errors };
+  const svc = byId(s.services, p.serviceId);
+  const client = byId(s.clients, p.clientId);
+  if (!client) return fail('Choose a client.');
+  const addOns = (p.addOns || []).map((id) => byId(s.addOns, id)).filter(Boolean);
+  const mustPrepay = client.noShows >= s.settings.noShowsForPrepay;
+  const price = svc.price + addOns.reduce((a, x) => a + x.price, 0);
+  const pending = !!(p.depositRequested || mustPrepay);
+  const b = {
+    id: uid('bk'), ref: nextRef(s), clientId: p.clientId, serviceId: svc.id, staffId: p.staffId, roomId: p.roomId, date: p.date, start: p.start,
+    duration: svc.duration + addOns.reduce((a, x) => a + x.duration, 0), buffer: svc.buffer, price, addOns: addOns.map((a) => a.id),
+    status: pending ? 'pending' : 'booked', source: p.source || 'frontdesk',
+    deposit: mustPrepay ? price : pending ? Math.round((price * s.settings.depositPct) / 100) : 0, depositPaid: 0,
+    holdUntil: pending ? nowTs() + s.settings.holdMins * 60000 : null,
+    notes: String(p.notes || '').slice(0, 500), createdAt: nowTs(), createdBy: h.user.id, groupId: p.groupId || null,
+    completedAt: null, checkedOut: false, treatmentNotes: '', recommended: [],
+  };
+  s.bookings.push(b);
+  logMessage(s, client, 'whatsapp', pending
+    ? `Payment link ${naira(b.deposit)} for ${svc.name} ${fmtTime(b.start)} — slot held ${s.settings.holdMins} min`
+    : `Booking confirmed: ${svc.name} ${b.date} ${fmtTime(b.start)} with ${first(staffName(s, b.staffId))}`);
+  if (!client.intake) logMessage(s, client, 'whatsapp', 'Intake form link sent');
+  h.audit('booking.create', `${b.ref} · ${client.name}`, '—', `${svc.name} ${b.date} ${fmtTime(b.start)}`);
+  return { booking: b, warnings: v.warnings, mustPrepay };
+}
+
+export function rescheduleBooking(s, h, id, patch) {
+  const b = byId(s.bookings, id);
+  if (!b) return fail('Booking not found.');
+  if (['completed', 'cancelled', 'no_show', 'in_treatment'].includes(b.status)) return fail('This booking can no longer be moved.');
+  const clean = {};
+  for (const k of ['date', 'start', 'staffId', 'roomId']) if (patch[k] !== undefined) clean[k] = patch[k];
+  const next = { ...b, ...clean };
+  const v = validate(s, { ...next, ignoreId: id });
+  if (!v.ok) return { abort: true, error: v.errors[0], errors: v.errors };
+  h.audit('booking.reschedule', b.ref, `${b.date} ${fmtTime(b.start)} · ${staffName(s, b.staffId)}`, `${next.date} ${fmtTime(next.start)} · ${staffName(s, next.staffId)}`);
+  Object.assign(b, clean);
+  logMessage(s, byId(s.clients, b.clientId), 'whatsapp', `Booking moved to ${next.date} ${fmtTime(next.start)}`);
+  return { booking: b, warnings: v.warnings };
+}
+
+const TRANSITIONS = {
+  pending: ['booked', 'cancelled'],
+  booked: ['confirmed', 'checked_in', 'cancelled', 'no_show'],
+  confirmed: ['checked_in', 'cancelled', 'no_show'],
+  checked_in: ['in_treatment', 'cancelled'],
+  in_treatment: ['completed'],
+};
+
+export function setBookingStatus(s, h, id, status, opts = {}) {
+  const b = byId(s.bookings, id);
+  if (!b) return fail('Booking not found.');
+  const before = b.status;
+  if (!TRANSITIONS[before]?.includes(status)) return fail(`Can’t change ${before.replace('_', ' ')} to ${status.replace('_', ' ')}.`);
+  b.status = status;
+  const room = byId(s.rooms, b.roomId);
+  const client = byId(s.clients, b.clientId);
+  const svc = byId(s.services, b.serviceId);
+  const out = {};
+  if (status === 'booked' && before === 'pending') { b.depositPaid = b.deposit; b.holdUntil = null; logMessage(s, client, 'whatsapp', `Deposit received · ${svc.name} confirmed for ${b.date} ${fmtTime(b.start)}`); }
+  if (status === 'checked_in') b.checkedInAt = nowTs();
+  if (status === 'in_treatment' && room) room.status = 'in_use';
+  if (status === 'completed') {
+    b.completedAt = nowTs();
+    if (opts.notes != null) b.treatmentNotes = String(opts.notes).slice(0, 2000);
+    if (Array.isArray(opts.recommended)) b.recommended = opts.recommended.filter((x) => byId(s.products, x));
+    if (room) room.status = 'needs_cleaning';
+    out.lowStock = [];
+    for (const r of svc.recipe) {
+      const p = byId(s.products, r.productId);
+      if (!p) continue;
+      p.stock = Math.max(0, p.stock - r.qty);
+      s.stockMoves.unshift({ id: uid('sm'), ts: nowTs(), productId: p.id, qty: -r.qty, reason: 'treatment', ref: b.ref, by: h.user.id });
+      if (p.stock <= p.reorder) out.lowStock.push(p.name);
+    }
+  }
+  if (status === 'no_show') {
+    client.noShows = (client.noShows || 0) + 1;
+    if (client.noShows >= s.settings.noShowsForPrepay && !client.tags.includes('No-show risk')) client.tags.push('No-show risk');
+    if (b.depositPaid) b.depositOutcome = 'forfeited';
+  }
+  if (status === 'cancelled') {
+    b.cancelReason = String(opts.reason || '').slice(0, 200);
+    const hoursBefore = (new Date(`${b.date}T00:00:00`).getTime() + b.start * 60000 - nowTs()) / 3600000;
+    b.depositOutcome = b.depositPaid ? (hoursBefore > s.settings.freeCancelHours ? (opts.refundChoice === 'refunded' ? 'refunded' : 'credit') : 'forfeited') : null;
+    b.holdUntil = null;
+    const w = s.waitlist.find((x) => x.status === 'waiting' && x.date === b.date && byId(s.services, x.serviceId)?.skill === svc.skill);
+    if (w) { w.status = 'notified'; out.waitlisted = byId(s.clients, w.clientId)?.name; logMessage(s, byId(s.clients, w.clientId), 'whatsapp', `A ${svc.category.toLowerCase()} slot opened on ${b.date} at ${fmtTime(b.start)} — reply to book`); }
+    if (!opts.system) logMessage(s, client, 'whatsapp', `Booking ${b.ref} cancelled${b.depositOutcome ? ` · deposit ${b.depositOutcome}` : ''}`);
+  }
+  h.audit(`booking.${status}`, `${b.ref} · ${client?.name}`, before, status + (opts.reason ? ` (${opts.reason})` : ''));
+  return out;
+}
+
+/* ====================================================================
+   Checkout — the bill is always priced from the catalog, never trusted from the browser
+   ==================================================================== */
+export function priceBill(s, a) {
+  const lines = [];
+  for (const it of a.items || []) {
+    const qty = Math.max(1, Math.floor(Number(it.qty) || 1));
+    if (it.kind === 'service' && it.bookingId) {
+      const b = byId(s.bookings, it.bookingId);
+      if (!b) return fail('Booking not found.');
+      lines.push({ kind: 'service', refId: b.serviceId, bookingId: b.id, name: byId(s.services, b.serviceId).name, price: b.price, qty: 1, staffId: b.staffId });
+    } else if (it.kind === 'service') {
+      const sv = byId(s.services, it.refId);
+      if (!sv) return fail('Unknown service.');
+      lines.push({ kind: 'service', refId: sv.id, name: sv.name, price: sv.price, qty, staffId: it.staffId && byId(s.staff, it.staffId) ? it.staffId : null });
+    } else if (it.kind === 'product') {
+      const p = byId(s.products, it.refId);
+      if (!p || p.type !== 'retail') return fail('Unknown product.');
+      lines.push({ kind: 'product', refId: p.id, name: p.name, price: p.price, qty, staffId: it.staffId && byId(s.staff, it.staffId) ? it.staffId : null });
+    } else if (it.kind === 'giftcard') {
+      const v = Math.round(Number(it.price));
+      if (!(v >= 5000 && v <= 1000000)) return fail('Gift card value must be between ₦5,000 and ₦1,000,000.');
+      lines.push({ kind: 'giftcard', refId: 'giftcard', name: `Gift card ${naira(v)}`, price: v, qty: 1, recipient: String(it.recipient || '').slice(0, 80) });
+    }
+  }
+  const subtotal = lines.reduce((x, l) => x + l.price * l.qty, 0);
+  const promo = a.promo ? s.promotions.find((p) => p.active && p.code === String(a.promo).trim().toUpperCase() && p.ends >= isoDate(nowTs()) && (!p.limit || p.uses < p.limit)) : null;
+  const discountPct = promo ? null : Math.max(0, Math.min(100, Number(a.discountPct) || 0));
+  const discount = promo ? (promo.type === 'percent' ? Math.round((subtotal * promo.value) / 100) : Math.min(subtotal, promo.value)) : Math.round((subtotal * discountPct) / 100);
+  const vat = s.settings.vatEnabled ? Math.round(((subtotal - discount) * s.settings.vatPct) / 100) : 0;
+  const tip = Math.max(0, Math.round(Number(a.tip) || 0));
+  const deposit = lines.filter((l) => l.bookingId).reduce((x, l) => x + (byId(s.bookings, l.bookingId)?.depositPaid || 0), 0);
+  const total = subtotal - discount + vat + tip;
+  return { lines, subtotal, promo, discountPct, discount, vat, tip, deposit, total };
+}
+
+export function checkout(s, h, a) {
+  const bill = priceBill(s, a);
+  if (bill.abort) return bill;
+  if (!bill.lines.length) return fail('The bill is empty.');
+  const paid = (a.payments || []).map((p) => ({ method: String(p.method), amount: Math.max(0, Math.round(Number(p.amount) || 0)), ref: p.ref ? String(p.ref) : undefined }));
+  const VALID = ['cash', 'card', 'transfer', 'online', 'giftcard', 'package', 'membership', 'points'];
+  if (paid.some((p) => !VALID.includes(p.method))) return fail('Unknown payment method.');
+  const due = bill.total - bill.deposit;
+  const sumPaid = paid.reduce((x, p) => x + p.amount, 0);
+  if (sumPaid < due) return fail(`${naira(due - sumPaid)} still to pay.`);
+  const change = sumPaid - due;
+  if (change > 0) {
+    const cash = [...paid].reverse().find((p) => p.method === 'cash');
+    if (!cash || cash.amount < change) return fail('Overpayment is only allowed in cash (change given).');
+    cash.amount -= change;
+  }
+  const client = a.clientId ? byId(s.clients, a.clientId) : null;
+  if (a.clientId && !client) return fail('Client not found.');
+  for (const l of bill.lines) {
+    if (l.kind === 'product') {
+      const p = byId(s.products, l.refId);
+      if (p.stock < l.qty) return fail(`Only ${p.stock} × ${p.name} in stock.`);
+    }
+    if (l.bookingId) {
+      const b = byId(s.bookings, l.bookingId);
+      if (b.checkedOut) return fail(`${b.ref} is already paid.`);
+      if (!['completed', 'in_treatment', 'checked_in'].includes(b.status)) return fail(`${b.ref} hasn’t been checked in.`);
+    }
+  }
+  for (const p of paid) {
+    if (p.method === 'giftcard') {
+      const g = s.giftCards.find((x) => x.code === String(p.ref || '').toUpperCase());
+      if (!g || g.status !== 'active') return fail('Gift card not found or not active.');
+      if (g.expiresAt < isoDate(nowTs())) return fail('That gift card has expired.');
+      if (g.balance < p.amount) return fail(`Gift card balance is only ${naira(g.balance)}.`);
+    }
+    if (p.method === 'points') {
+      if (!client) return fail('Choose the client to redeem points.');
+      if (client.loyaltyPoints < Math.ceil(p.amount / s.settings.pointValue)) return fail('Not enough loyalty points.');
+    }
+    if (p.method === 'package' || p.method === 'membership') {
+      const cr = byId(s.credits, p.ref);
+      if (!cr || cr.clientId !== client?.id || cr.status !== 'active' || cr.creditsLeft < 1) return fail('Choose a valid package or membership credit.');
+    }
+  }
+  // All checks passed — apply.
+  const rec = {
+    id: uid('sa'), receipt: `RC-${Math.max(20500, ...s.sales.map((x) => Number(x.receipt.slice(3)) || 0)) + 1}`,
+    date: h.now.today, ts: nowTs(), cashierId: h.user.id, channel: 'desk', refunded: 0, rebooked: false,
+    clientId: client?.id ?? null, items: bill.lines, subtotal: bill.subtotal, discount: bill.discount, discountPct: bill.discountPct, promo: bill.promo?.code ?? null,
+    discountApprovedBy: h.approvedBy ?? null, vat: bill.vat, tip: bill.tip, tipStaffId: bill.lines.find((l) => l.staffId)?.staffId ?? null, total: bill.total,
+    payments: [...(bill.deposit ? [{ method: 'online', amount: bill.deposit }] : []), ...paid.filter((p) => p.amount > 0)],
+  };
+  for (const l of bill.lines) {
+    if (l.kind === 'product') {
+      const p = byId(s.products, l.refId);
+      p.stock -= l.qty;
+      s.stockMoves.unshift({ id: uid('sm'), ts: nowTs(), productId: p.id, qty: -l.qty, reason: 'sale', ref: rec.receipt, by: h.user.id });
+    }
+    if (l.bookingId) {
+      const b = byId(s.bookings, l.bookingId);
+      b.checkedOut = true;
+      if (b.status !== 'completed') { b.status = 'completed'; b.completedAt = nowTs(); }
+    }
+  }
+  for (const p of paid) {
+    if (p.method === 'giftcard') { const g = s.giftCards.find((x) => x.code === p.ref.toUpperCase()); g.balance -= p.amount; if (g.balance === 0) g.status = 'redeemed'; }
+    if (p.method === 'points') client.loyaltyPoints -= Math.ceil(p.amount / s.settings.pointValue);
+    if (p.method === 'package' || p.method === 'membership') byId(s.credits, p.ref).creditsLeft -= 1;
+  }
+  const giftCodes = [];
+  bill.lines.filter((l) => l.kind === 'giftcard').forEach((l) => {
+    let code;
+    do code = `RJV-${Math.random().toString(36).slice(2, 6).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`; while (s.giftCards.some((g) => g.code === code));
+    s.giftCards.unshift({ id: uid('gc'), code, value: l.price, balance: l.price, buyer: client?.name ?? 'Walk-in', recipient: l.recipient || '—', issuedAt: h.now.today, expiresAt: addDays(h.now.today, s.settings.giftCardMonths * 30), channel: 'desk', status: 'active' });
+    giftCodes.push(code);
+  });
+  if (bill.promo) bill.promo.uses += 1;
+  if (client) client.loyaltyPoints += Math.floor(((rec.total - rec.tip) / 1000) * s.settings.pointsPerThousand);
+  s.sales.push(rec);
+  if (client) logMessage(s, client, 'whatsapp', `Receipt ${rec.receipt} · ${naira(rec.total)}`);
+  if (rec.discountApprovedBy) h.audit('discount.approve', rec.receipt, '—', `${rec.discountPct}% by ${staffName(s, rec.discountApprovedBy)}`);
+  h.audit('sale.create', rec.receipt, '—', naira(rec.total));
+  return { sale: { ...rec, change, giftCodes } };
+}
+
+/* ====================================================================
+   Inventory
+   ==================================================================== */
+export function adjustStock(s, h, productId, delta, reason) {
+  const p = byId(s.products, productId);
+  if (!p) return fail('Product not found.');
+  const before = p.stock;
+  p.stock = Math.max(0, p.stock + delta);
+  s.stockMoves.unshift({ id: uid('sm'), ts: nowTs(), productId, qty: p.stock - before, reason, by: h.user.id });
+  h.audit('stock.adjust', p.name, before, `${p.stock} (${reason})`);
+  return {};
+}
+
+function draftPO(s, h, supplierId, items) {
+  const n = Math.max(231, ...s.purchaseOrders.map((p) => Number(p.number.slice(3)) || 0)) + 1;
+  const po = { id: uid('po'), number: `PO-${String(n).padStart(4, '0')}`, supplierId, status: 'draft', createdAt: nowTs(), expected: null, items };
+  s.purchaseOrders.unshift(po);
+  h.audit('po.create', po.number, '—', `${items.length} lines`);
+  return po;
+}
+
+/* ====================================================================
+   Helpers for the registry
+   ==================================================================== */
+const str = (v, max = 200) => String(v ?? '').trim().slice(0, max);
+const isDate = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v));
+const roomEditor = (u) => ['owner', 'manager', 'attendant'].includes(u.role);
+const ROOM_STATUS = ['available', 'in_use', 'needs_cleaning', 'out_of_order'];
+const TEMPLATES = { early: [540, 1020], mid: [600, 1140], late: [750, 1260] };
+const CYCLE = ['early', 'mid', 'late', 'off', 'leave'];
+function setShift(s, staffId, date, patch) {
+  let sh = s.shifts.find((x) => x.staffId === staffId && x.date === date);
+  if (!sh) { const v = shiftRecord(s, staffId, date); sh = { id: uid('sh'), staffId, date, type: v.type, start: v.start ?? 600, end: v.end ?? 1140, tmpl: v.tmpl ?? 'mid' }; s.shifts.push(sh); }
+  Object.assign(sh, patch);
+  return sh;
+}
+export function lastVisit(s, clientId) {
+  let last = null;
+  for (const b of s.bookings) if (b.clientId === clientId && b.status === 'completed' && (!last || b.date > last)) last = b.date;
+  return last;
+}
+export const SEGMENTS = {
+  all: ['All opted-in clients', () => true],
+  vip: ['VIP clients', (c) => c.tags.includes('VIP')],
+  lapsed: ['Lapsed (no visit in 60+ days)', (c, last, today) => !last || diffDays(today, last) > 60],
+  members: ['Members', (c) => c.tags.includes('Member')],
+  bday: ['Birthday this month', (c, last, today) => c.birthday?.slice(0, 2) === today.slice(5, 7)],
+};
+export function campaignAudience(s, segment, channel, today) {
+  const key = channel === 'WhatsApp' ? 'whatsapp' : channel === 'SMS' ? 'sms' : 'email';
+  const seg = SEGMENTS[segment];
+  if (!seg) return [];
+  return s.clients.filter((c) => c.marketing?.[key] && seg[1](c, lastVisit(s, c.id), today));
+}
+
+/* ====================================================================
+   The registry
+   ==================================================================== */
+export const ACTIONS = {
+  /* ---- Bookings ---- */
+  'booking.create': { cap: 'bookings', run: (s, h, a) => createBooking(s, h, a) },
+  'booking.createGroup': {
+    cap: 'bookings',
+    run: (s, h, a) => {
+      if (!Array.isArray(a.bookings) || a.bookings.length < 2 || a.bookings.length > 8) return fail('A group booking needs 2–8 guests.');
+      const groupId = uid('grp');
+      const made = [];
+      for (const p of a.bookings) {
+        const r = createBooking(s, h, { ...p, groupId });
+        if (r.abort) return r;
+        made.push(r.booking);
+      }
+      return { booking: made[0], bookings: made };
+    },
+  },
+  'booking.reschedule': { cap: 'bookings', run: (s, h, a) => rescheduleBooking(s, h, a.id, a.patch || {}) },
+  'booking.status': {
+    cap: null,
+    check: (s, u, a) => {
+      if (can(u.role, 'bookings')) return null;
+      const b = byId(s.bookings, a.id);
+      if (u.role === 'therapist' && b?.staffId === u.id && ['in_treatment', 'completed'].includes(a.status)) return null;
+      return 'You can’t change this booking.';
+    },
+    run: (s, h, a) => setBookingStatus(s, h, a.id, a.status, { reason: a.reason, refundChoice: a.refundChoice, notes: a.notes, recommended: a.recommended }),
+  },
+  'booking.checkIn': {
+    cap: 'bookings',
+    run: (s, h, a) => {
+      const b = byId(s.bookings, a.id);
+      if (!b) return fail('Booking not found.');
+      const locker = Number(a.lockerNo) || null;
+      if (locker && s.bookings.some((x) => x.id !== b.id && x.date === b.date && x.lockerNo === locker && ['checked_in', 'in_treatment'].includes(x.status))) return fail(`Locker ${locker} is already in use.`);
+      const r = setBookingStatus(s, h, a.id, 'checked_in');
+      if (r.abort) return r;
+      b.lockerNo = locker;
+      b.robe = str(a.robe, 4);
+      const c = byId(s.clients, b.clientId);
+      if (a.intakeSigned && (!c.intake || c.intake.expiresAt < h.now.today)) c.intake = { signedAt: h.now.today, expiresAt: addDays(h.now.today, 365) };
+      return {};
+    },
+  },
+  'booking.markRebooked': { cap: 'payments', run: (s, h, a) => { const x = byId(s.sales, a.saleId); if (x) x.rebooked = true; return {}; } },
+  'block.create': {
+    cap: 'bookings',
+    run: (s, h, a) => {
+      if (!isDate(a.date) || !(Number(a.end) > Number(a.start)) || !str(a.label)) return fail('Give the block a date, a time range and a label.');
+      if (!a.staffId && !a.roomId) return fail('Choose a therapist or a room.');
+      const bl = { id: uid('bl'), date: a.date, start: Number(a.start), end: Number(a.end), staffId: a.staffId || undefined, roomId: a.roomId || undefined, label: str(a.label, 60) };
+      s.blocks.push(bl);
+      h.audit('block.create', bl.label, '—', `${bl.date} ${fmtTime(bl.start)}–${fmtTime(bl.end)}`);
+      return { block: bl };
+    },
+  },
+  'block.delete': { cap: 'bookings', run: (s, h, a) => { const i = s.blocks.findIndex((b) => b.id === a.id); if (i < 0) return fail('Block not found.'); h.audit('block.delete', s.blocks[i].label); s.blocks.splice(i, 1); return {}; } },
+  'waitlist.add': {
+    cap: 'bookings',
+    run: (s, h, a) => {
+      if (!byId(s.clients, a.clientId) || !byId(s.services, a.serviceId) || !isDate(a.date)) return fail('Choose a client, service and date.');
+      s.waitlist.push({ id: uid('wt'), clientId: a.clientId, serviceId: a.serviceId, date: a.date, window: str(a.window || 'Any time', 40), createdAt: nowTs(), status: 'waiting' });
+      return {};
+    },
+  },
+  'waitlist.set': {
+    cap: 'bookings',
+    run: (s, h, a) => {
+      const w = byId(s.waitlist, a.id);
+      if (!w || !['waiting', 'notified', 'booked', 'removed'].includes(a.status)) return fail('Not found.');
+      w.status = a.status;
+      if (a.status === 'notified') logMessage(s, byId(s.clients, w.clientId), 'whatsapp', 'A slot is available — reply to book');
+      return {};
+    },
+  },
+
+  /* ---- Front desk ---- */
+  'sale.checkout': {
+    cap: 'payments',
+    approval: (s, u, a) => {
+      if (isManager(u)) return null;
+      const pct = Number(a.discountPct) || 0;
+      return !a.promo && pct > s.settings.frontDeskDiscountLimit ? `Discount of ${pct}% is above the ${s.settings.frontDeskDiscountLimit}% limit` : null;
+    },
+    run: (s, h, a) => checkout(s, h, a),
+  },
+  'sale.refund': {
+    cap: 'payments',
+    approval: (s, u, a) => (!isManager(u) && Number(a.amount) > s.settings.refundWithoutManager ? `Refund above ${naira(s.settings.refundWithoutManager)}` : null),
+    run: (s, h, a) => {
+      const sale = byId(s.sales, a.id);
+      if (!sale) return fail('Sale not found.');
+      const amount = Math.round(Number(a.amount) || 0);
+      const max = sale.total - (sale.refunded || 0);
+      if (!(amount > 0) || amount > max) return fail(`Refund must be between ₦1 and ${naira(max)}.`);
+      sale.refunded = (sale.refunded || 0) + amount;
+      sale.refundReason = str(a.reason, 80);
+      h.audit('sale.refund', sale.receipt, naira(sale.total), `Refunded ${naira(amount)} · ${sale.refundReason}${h.approvedBy ? ` · approved by ${staffName(s, h.approvedBy)}` : ''}`);
+      return {};
+    },
+  },
+  'cashup.submit': {
+    cap: 'payments',
+    approval: (s, u) => (isManager(u) ? null : 'Cash-up needs manager sign-off'),
+    run: (s, h, a) => {
+      if (s.cashups.some((c) => c.date === h.now.today)) return fail('Today’s cash-up is already signed off.');
+      const cash = s.sales.filter((x) => x.date === h.now.today).reduce((t, x) => t + x.payments.filter((p) => p.method === 'cash').reduce((y, p) => y + p.amount, 0), 0);
+      const float = 50000;
+      const expectedCash = float + cash;
+      const counted = Math.round(Number(a.countedCash));
+      if (!(counted >= 0)) return fail('Enter the counted cash.');
+      const variance = counted - expectedCash;
+      if (variance !== 0 && !str(a.reason)) return fail('Give a reason for the variance.');
+      s.cashups.unshift({ id: uid('cu'), date: h.now.today, float, expectedCash, countedCash: counted, cardCounted: a.cardCounted === '' || a.cardCounted == null ? null : Number(a.cardCounted), variance, reason: str(a.reason), by: h.user.id, approvedBy: h.approvedBy ?? h.user.id, ts: nowTs() });
+      h.audit('cashup.signoff', `Cash-up ${h.now.today}`, naira(expectedCash), `${naira(counted)} · variance ${naira(variance)}`);
+      return {};
+    },
+  },
+
+  /* ---- Clients ---- */
+  'client.save': {
+    cap: 'clients', edit: true,
+    run: (s, h, a) => {
+      const f = a.fields || {};
+      const name = str(f.name, 80);
+      const digits = String(f.phone || '').replace(/\D/g, '');
+      if (!name) return fail('Enter the client’s name.');
+      if (digits.length < 10) return fail('Enter a valid WhatsApp number.');
+      const email = str(f.email, 120).toLowerCase();
+      if (email && !/^\S+@\S+\.\S+$/.test(email)) return fail('Enter a valid email address.');
+      const dupe = s.clients.find((c) => c.id !== a.id && (c.phone.replace(/\D/g, '').endsWith(digits.slice(-10)) || (email && c.email === email)));
+      if (dupe) return fail(`${dupe.name} already has this phone number or email.`);
+      let c = a.id ? byId(s.clients, a.id) : null;
+      if (a.id && !c) return fail('Client not found.');
+      if (!c) { c = { id: uid('cl'), createdAt: h.now.today, source: str(f.source || 'Front desk', 30), tags: [], loyaltyPoints: 0, noShows: 0, intake: null, preferences: {}, marketing: {}, conditions: [], allergies: [], notes: '' }; s.clients.push(c); }
+      const list = (v) => (Array.isArray(v) ? v : String(v || '').split(',')).map((x) => str(x, 60)).filter(Boolean);
+      Object.assign(c, { name, phone: str(f.phone, 30), email, gender: str(f.gender, 10), birthday: /^\d{2}-\d{2}$/.test(f.birthday || '') ? f.birthday : '', notes: str(f.notes, 500) });
+      if (f.allergies !== undefined) c.allergies = list(f.allergies);
+      if (f.conditions !== undefined) c.conditions = list(f.conditions).map((x) => x.toLowerCase());
+      if (f.preferences) c.preferences = { ...c.preferences, ...f.preferences, therapistId: f.preferences.therapistId && byId(s.staff, f.preferences.therapistId) ? f.preferences.therapistId : null };
+      if (f.marketing) c.marketing = { whatsapp: !!f.marketing.whatsapp, sms: !!f.marketing.sms, email: !!f.marketing.email };
+      if (f.vip !== undefined) { c.tags = c.tags.filter((t) => t !== 'VIP'); if (f.vip) c.tags.unshift('VIP'); }
+      h.audit(a.id ? 'client.update' : 'client.create', c.name);
+      return { client: c };
+    },
+  },
+
+  /* ---- Inbox ---- */
+  'convo.read': { cap: 'inbox', run: (s, h, a) => { const c = byId(s.conversations, a.id); if (c) c.unread = 0; return {}; } },
+  'convo.reply': {
+    cap: 'inbox',
+    run: (s, h, a) => {
+      const c = byId(s.conversations, a.id);
+      const text = str(a.text, 2000);
+      if (!c || !text) return fail('Type a message.');
+      c.messages.push({ dir: 'out', text, ts: nowTs(), by: h.user.id });
+      if (!c.assignee) c.assignee = h.user.id;
+      if (c.status === 'resolved') c.status = 'open';
+      return {};
+    },
+  },
+  'convo.assign': { cap: 'inbox', run: (s, h, a) => { const c = byId(s.conversations, a.id); if (!c) return fail('Not found.'); c.assignee = a.staffId && byId(s.staff, a.staffId) ? a.staffId : null; return {}; } },
+  'convo.status': { cap: 'inbox', run: (s, h, a) => { const c = byId(s.conversations, a.id); if (!c || !['open', 'resolved'].includes(a.status)) return fail('Not found.'); c.status = a.status; return {}; } },
+
+  /* ---- Orders ---- */
+  'order.advance': {
+    cap: 'orders', edit: true,
+    run: (s, h, a) => {
+      const FLOW = ['placed', 'paid', 'packed', 'dispatched', 'delivered'];
+      const o = byId(s.orders, a.id);
+      if (!o) return fail('Order not found.');
+      const next = FLOW[FLOW.indexOf(o.status) + 1];
+      if (!next) return fail('Order is already complete.');
+      const before = o.status;
+      o.status = next;
+      if (next === 'dispatched' && o.delivery === 'delivery') o.courier = str(a.courier || 'GIG Logistics', 40);
+      logMessage(s, byId(s.clients, o.clientId), 'whatsapp', `Order #${o.number}: ${o.delivery === 'pickup' && next === 'dispatched' ? 'ready for pickup' : next}`);
+      h.audit('order.status', `#${o.number}`, before, next === 'paid' ? 'paid (marked manually)' : next);
+      return {};
+    },
+  },
+
+  /* ---- Staff ---- */
+  'leave.request': {
+    cap: null,
+    run: (s, h, a) => {
+      if (!isDate(a.from) || !isDate(a.to) || a.to < a.from) return fail('Choose valid dates.');
+      if (!str(a.reason)) return fail('Give a reason.');
+      s.leaveRequests.unshift({ id: uid('lv'), staffId: h.user.id, from: a.from, to: a.to, reason: str(a.reason), status: 'pending', createdAt: nowTs() });
+      return {};
+    },
+  },
+  'swap.request': {
+    cap: null,
+    run: (s, h, a) => {
+      if (!isDate(a.date) || !byId(s.staff, a.toStaff) || a.toStaff === h.user.id) return fail('Choose a colleague and a date.');
+      s.swaps.unshift({ id: uid('sw'), fromStaff: h.user.id, toStaff: a.toStaff, date: a.date, reason: str(a.reason), status: 'pending', createdAt: nowTs() });
+      return {};
+    },
+  },
+  'leave.decide': {
+    cap: 'approve',
+    run: (s, h, a) => {
+      const l = byId(s.leaveRequests, a.id);
+      if (!l || l.status !== 'pending' || !['approved', 'rejected'].includes(a.status)) return fail('Request not found.');
+      l.status = a.status;
+      if (a.status === 'approved') for (let d = l.from; d <= l.to; d = addDays(d, 1)) setShift(s, l.staffId, d, { type: 'leave' });
+      h.audit(`leave.${a.status}`, staffName(s, l.staffId), `${l.from} – ${l.to}`, a.status);
+      const affected = s.bookings.filter((b) => b.staffId === l.staffId && b.date >= l.from && b.date <= l.to && ['booked', 'confirmed', 'pending'].includes(b.status)).length;
+      return { affected: a.status === 'approved' ? affected : 0 };
+    },
+  },
+  'swap.decide': {
+    cap: 'approve',
+    run: (s, h, a) => {
+      const w = byId(s.swaps, a.id);
+      if (!w || w.status !== 'pending' || !['approved', 'rejected'].includes(a.status)) return fail('Request not found.');
+      w.status = a.status;
+      if (a.status === 'approved') {
+        const pick = (r) => ({ type: r.type, start: r.start ?? 600, end: r.end ?? 1140, tmpl: r.tmpl ?? 'mid' });
+        const px = pick(shiftRecord(s, w.fromStaff, w.date));
+        const py = pick(shiftRecord(s, w.toStaff, w.date));
+        setShift(s, w.fromStaff, w.date, py);
+        setShift(s, w.toStaff, w.date, px);
+      }
+      h.audit(`swap.${a.status}`, `${staffName(s, w.fromStaff)} ↔ ${staffName(s, w.toStaff)}`, w.date, a.status);
+      return {};
+    },
+  },
+  'roster.cycle': {
+    cap: 'rosters', check: (s, u) => (access(u.role, 'rosters') === 'full' ? null : 'Only managers edit the roster.'),
+    run: (s, h, a) => {
+      if (!byId(s.staff, a.staffId) || !isDate(a.date)) return fail('Not found.');
+      const cur = shiftRecord(s, a.staffId, a.date);
+      const curKey = cur.type === 'work' ? cur.tmpl ?? 'mid' : cur.type;
+      const nxt = CYCLE[(CYCLE.indexOf(curKey) + 1) % CYCLE.length];
+      setShift(s, a.staffId, a.date, TEMPLATES[nxt] ? { type: 'work', tmpl: nxt, start: TEMPLATES[nxt][0], end: TEMPLATES[nxt][1] } : { type: nxt });
+      h.audit('roster.change', `${staffName(s, a.staffId)} ${a.date}`, curKey, nxt);
+      const clash = nxt === 'off' || nxt === 'leave' ? s.bookings.filter((b) => b.staffId === a.staffId && b.date === a.date && ['booked', 'confirmed', 'pending'].includes(b.status)).length : 0;
+      return { clash };
+    },
+  },
+  'roster.copyWeek': {
+    cap: 'rosters', check: (s, u) => (access(u.role, 'rosters') === 'full' ? null : 'Only managers edit the roster.'),
+    run: (s, h, a) => {
+      if (!isDate(a.monday)) return fail('Choose a week.');
+      for (const st of s.staff.filter((x) => x.role !== 'owner' && x.active)) for (let i = 0; i < 7; i++) {
+        const date = addDays(a.monday, i);
+        const prev = shiftRecord(s, st.id, addDays(date, -7));
+        setShift(s, st.id, date, { type: prev.type, start: prev.start ?? 600, end: prev.end ?? 1140, tmpl: prev.tmpl ?? 'mid' });
+      }
+      h.audit('roster.copy', `Week of ${a.monday}`, '—', 'Copied from previous week');
+      return {};
+    },
+  },
+  'staff.save': {
+    cap: 'settings',
+    run: (s, h, a) => {
+      const f = a.fields || {};
+      const name = str(f.name, 80);
+      const email = str(f.email, 120).toLowerCase();
+      const ROLES = ['owner', 'manager', 'frontdesk', 'therapist', 'attendant', 'inventory', 'accountant'];
+      if (!name || !/^\S+@\S+\.\S+$/.test(email)) return fail('Enter a name and a valid email.');
+      if (!ROLES.includes(f.role)) return fail('Choose a role.');
+      if (s.staff.some((x) => x.id !== a.id && x.email.toLowerCase() === email)) return fail('Another user already has this email.');
+      let st = a.id ? byId(s.staff, a.id) : null;
+      if (a.id && !st) return fail('User not found.');
+      if (st && st.id === h.user.id && (f.role !== 'owner' || f.active === false)) return fail('You can’t remove your own owner access.');
+      if (f.password && String(f.password).length < 8) return fail('Passwords need at least 8 characters.');
+      if (f.pin && !/^\d{4}$/.test(String(f.pin))) return fail('The PIN must be 4 digits.');
+      if (!st) {
+        if (!f.password) return fail('Set a password of at least 8 characters.');
+        st = { id: uid('st'), joined: h.now.today, certifications: [], commissionPlan: null, pattern: { tmpl: 'mid', start: 600, end: 1140, off: [0] } };
+        s.staff.push(st);
+      }
+      Object.assign(st, {
+        name, email, role: f.role, title: str(f.title, 60) || f.role, phone: str(f.phone, 30), active: f.active !== false,
+        skills: f.role === 'therapist' ? (Array.isArray(f.skills) ? f.skills : []).filter((k) => ['massage', 'prenatal', 'facial', 'body', 'nails', 'waxing', 'mens'].includes(k)) : [],
+        level: f.role === 'therapist' ? (f.level === 'Senior' ? 'Senior' : 'Junior') : undefined,
+      });
+      if (f.role === 'therapist' && !st.commissionPlan) st.commissionPlan = 'standard';
+      if (f.password) { st.passwordHash = h.hashSecret(String(f.password)); if (st.id !== h.user.id) h.revokeSessions?.(st.id); }
+      if (f.pin) st.pinHash = h.hashSecret(String(f.pin));
+      if (!st.active) h.revokeSessions?.(st.id);
+      h.audit(a.id ? 'user.update' : 'user.create', `${name} (${f.role})`, '—', `${st.active ? 'active' : 'disabled'}${f.password ? ' · password set' : ''}${f.pin ? ' · PIN set' : ''}`);
+      return { staffId: st.id };
+    },
+  },
+
+  /* ---- Catalog ---- */
+  'service.save': {
+    cap: 'prices', check: (s, u) => (access(u.role, 'prices') === 'full' ? null : 'Only the owner edits services.'),
+    run: (s, h, a) => {
+      const f = a.fields || {};
+      const price = Math.round(Number(f.price));
+      const duration = Math.round(Number(f.duration));
+      const buffer = Math.round(Number(f.buffer));
+      if (!(price > 0) || !(duration >= 15 && duration <= 480) || !(buffer >= 0 && buffer <= 60)) return fail('Check the price, duration (15–480 min) and buffer (0–60 min).');
+      let sv = a.id ? byId(s.services, a.id) : null;
+      if (!sv) {
+        const name = str(f.name, 80);
+        if (!name || !str(f.category) || !f.skill || !Array.isArray(f.roomTypes) || !f.roomTypes.length) return fail('Name, category, skill and at least one room type are required.');
+        sv = { id: uid('sv'), name, category: str(f.category, 40), skill: f.skill, roomTypes: f.roomTypes, recipe: [], contraindications: [], online: true, deposit: 'none', description: '' };
+        s.services.push(sv);
+        h.audit('service.create', name, '—', naira(price));
+      } else if (sv.price !== price) h.audit('price.change', `${sv.name} ${sv.duration}`, naira(sv.price), naira(price));
+      Object.assign(sv, { price, duration, buffer, online: f.online !== false, deposit: f.deposit === 'online' ? 'online' : 'none', description: str(f.description, 1000) });
+      if (f.contraindications !== undefined) sv.contraindications = String(f.contraindications).split(',').map((x) => str(x, 40).toLowerCase()).filter(Boolean);
+      return { serviceId: sv.id };
+    },
+  },
+  'price.propose': {
+    cap: 'prices',
+    run: (s, h, a) => {
+      const sv = byId(s.services, a.serviceId);
+      const to = Math.round(Number(a.to));
+      if (!sv || !(to > 0)) return fail('Enter a valid price.');
+      (s.proposals ||= []).unshift({ id: uid('pp'), serviceId: sv.id, from: sv.price, to, by: h.user.id, status: 'pending', ts: nowTs() });
+      h.audit('price.propose', `${sv.name} ${sv.duration}`, naira(sv.price), naira(to));
+      return {};
+    },
+  },
+  'price.decide': {
+    cap: 'prices', check: (s, u) => (access(u.role, 'prices') === 'full' ? null : 'Only the owner approves prices.'),
+    run: (s, h, a) => {
+      const p = byId(s.proposals || [], a.id);
+      if (!p || p.status !== 'pending') return fail('Proposal not found.');
+      p.status = a.status === 'approved' ? 'approved' : 'rejected';
+      if (p.status === 'approved') { const sv = byId(s.services, p.serviceId); h.audit('price.change', `${sv.name} ${sv.duration}`, naira(sv.price), naira(p.to)); sv.price = p.to; }
+      return {};
+    },
+  },
+
+  /* ---- Memberships ---- */
+  'credit.retry': {
+    cap: 'memberships', edit: true,
+    run: (s, h, a) => {
+      const c = byId(s.credits, a.id);
+      if (!c || c.status !== 'payment_failed') return fail('Nothing to retry.');
+      // Production: call the Paystack subscription API; the result arrives by webhook.
+      c.status = 'active'; c.creditsLeft += 1; c.renewsAt = addDays(h.now.today, 30);
+      h.audit('membership.charge', byId(s.clients, c.clientId)?.name, 'payment_failed', 'active');
+      return {};
+    },
+  },
+  'credit.pause': { cap: 'memberships', edit: true, run: (s, h, a) => { const c = byId(s.credits, a.id); if (!c || c.status !== 'active' || c.kind !== 'membership') return fail('Only active memberships can be paused.'); c.status = 'paused'; c.pausedAt = h.now.today; h.audit('membership.pause', byId(s.clients, c.clientId)?.name); return {}; } },
+  'credit.resume': { cap: 'memberships', edit: true, run: (s, h, a) => { const c = byId(s.credits, a.id); if (!c || c.status !== 'paused') return fail('Not paused.'); c.status = 'active'; h.audit('membership.resume', byId(s.clients, c.clientId)?.name); return {}; } },
+
+  /* ---- Rooms ---- */
+  'room.status': {
+    cap: 'rooms', check: (s, u) => (roomEditor(u) ? null : 'Only attendants and managers change room status.'),
+    run: (s, h, a) => { const r = byId(s.rooms, a.id); if (!r || !ROOM_STATUS.includes(a.status)) return fail('Not found.'); h.audit('room.status', r.name, r.status, a.status); r.status = a.status; return {}; },
+  },
+  'room.turnover': {
+    cap: 'rooms', check: (s, u) => (roomEditor(u) ? null : 'Only attendants and managers sign turnovers.'),
+    run: (s, h, a) => { const r = byId(s.rooms, a.id); if (!r) return fail('Not found.'); r.status = 'available'; s.checklists.unshift({ id: uid('ck'), type: 'Turnover', roomId: r.id, items: (a.items || []).map((x) => str(x, 80)), by: h.user.id, ts: nowTs() }); return {}; },
+  },
+  'wet.log': {
+    cap: 'rooms', check: (s, u) => (roomEditor(u) ? null : 'Only attendants and managers log readings.'),
+    run: (s, h, a) => {
+      if (!['Jacuzzi', 'Sauna', 'Steam room'].includes(a.area)) return fail('Unknown area.');
+      const rec = { id: uid('wl'), area: a.area, ts: nowTs(), by: h.user.id };
+      for (const k of ['chlorine', 'ph', 'temp']) if (a[k] !== undefined && a[k] !== '') { const v = Number(a[k]); if (!isFinite(v)) return fail(`Invalid ${k}.`); rec[k] = v; }
+      s.wetLogs.push(rec);
+      return {};
+    },
+  },
+  'ticket.create': {
+    cap: null,
+    run: (s, h, a) => {
+      if (!byId(s.rooms, a.target) || !str(a.title)) return fail('Choose the room and describe the problem.');
+      s.tickets.unshift({ id: uid('tk'), target: a.target, title: str(a.title, 120), priority: ['low', 'medium', 'high'].includes(a.priority) ? a.priority : 'medium', status: 'open', assignee: null, createdAt: nowTs(), notes: '', by: h.user.id });
+      return {};
+    },
+  },
+  'ticket.take': { cap: 'rooms', check: (s, u) => (roomEditor(u) ? null : 'Not allowed.'), run: (s, h, a) => { const t = byId(s.tickets, a.id); if (!t) return fail('Not found.'); t.assignee = h.user.id; return {}; } },
+  'ticket.advance': {
+    cap: 'rooms', check: (s, u) => (roomEditor(u) ? null : 'Not allowed.'),
+    run: (s, h, a) => { const t = byId(s.tickets, a.id); const NX = { open: 'in_progress', in_progress: 'fixed' }; if (!t || !NX[t.status]) return fail('Not found.'); h.audit('ticket.status', t.title, t.status, NX[t.status]); t.status = NX[t.status]; return {}; },
+  },
+  'checklist.sign': {
+    cap: 'rooms', check: (s, u) => (roomEditor(u) || u.role === 'frontdesk' ? null : 'Not allowed.'),
+    run: (s, h, a) => {
+      if (!['Opening', 'Closing'].includes(a.type)) return fail('Unknown checklist.');
+      if (s.checklists.some((c) => c.type === a.type && isoDate(c.ts) === h.now.today)) return fail(`${a.type} checklist already signed today.`);
+      s.checklists.unshift({ id: uid('ck'), type: a.type, items: (a.items || []).map((x) => str(x, 80)), by: h.user.id, ts: nowTs() });
+      return {};
+    },
+  },
+
+  /* ---- Inventory ---- */
+  'stock.adjust': {
+    cap: 'inventory', edit: true,
+    run: (s, h, a) => { const d = Math.round(Number(a.delta)); if (!d) return fail('Enter a change.'); if (!str(a.reason)) return fail('Give a reason.'); return adjustStock(s, h, a.productId, d, str(a.reason, 60)); },
+  },
+  'stock.count': {
+    cap: 'inventory', edit: true,
+    run: (s, h, a) => {
+      let n = 0;
+      for (const [id, v] of Object.entries(a.counts || {})) {
+        const p = byId(s.products, id); const q = Math.round(Number(v));
+        if (!p || !(q >= 0) || v === '' || v == null) continue;
+        if (q !== p.stock) adjustStock(s, h, id, q - p.stock, 'Stock count correction');
+        n += 1;
+      }
+      if (!n) return fail('Enter at least one count.');
+      return { counted: n };
+    },
+  },
+  'product.save': {
+    cap: 'inventory', edit: true,
+    run: (s, h, a) => {
+      const f = a.fields || {};
+      const name = str(f.name, 80);
+      if (!name || !['retail', 'backbar', 'consumable'].includes(f.type)) return fail('Enter a name and type.');
+      if (!byId(s.suppliers, f.supplierId)) return fail('Choose a supplier.');
+      const num = (v) => Math.max(0, Number(v) || 0);
+      let p = a.id ? byId(s.products, a.id) : null;
+      if (!p) { p = { id: uid('pr'), stock: 0 }; s.products.push(p); h.audit('product.create', name); }
+      else if (p.price !== num(f.price)) h.audit('product.price', name, naira(p.price), naira(num(f.price)));
+      Object.assign(p, { name, brand: str(f.brand, 60), type: f.type, category: str(f.category, 40), unit: ['pcs', 'ml', 'g'].includes(f.unit) ? f.unit : 'pcs', price: f.type === 'retail' ? num(f.price) : 0, cost: num(f.cost), reorder: num(f.reorder), supplierId: f.supplierId, expiresAt: isDate(f.expiresAt) ? f.expiresAt : null });
+      return { productId: p.id };
+    },
+  },
+  'po.autoDraft': {
+    cap: 'inventory', edit: true,
+    run: (s, h) => {
+      const open = new Set(s.purchaseOrders.filter((po) => po.status !== 'received').flatMap((po) => po.items.filter((i) => i.received < i.qty).map((i) => i.productId)));
+      const bySupplier = {};
+      s.products.filter((p) => p.stock <= p.reorder && !open.has(p.id)).forEach((p) => { (bySupplier[p.supplierId] ||= []).push({ productId: p.id, qty: Math.max(p.reorder * 2 - p.stock, p.reorder), cost: p.cost, received: 0 }); });
+      const made = Object.entries(bySupplier).map(([sup, items]) => draftPO(s, h, sup, items));
+      return { count: made.length };
+    },
+  },
+  'po.approve': {
+    cap: 'inventory', check: (s, u) => (isManager(u) ? null : 'Purchase orders need a manager’s approval.'),
+    run: (s, h, a) => {
+      const po = byId(s.purchaseOrders, a.id);
+      if (!po || po.status !== 'draft') return fail('Only drafts can be approved.');
+      po.status = 'sent'; po.approvedBy = h.user.id;
+      po.expected = addDays(h.now.today, byId(s.suppliers, po.supplierId)?.leadDays ?? 5);
+      h.audit('po.approve', po.number, 'draft', 'sent');
+      return {};
+    },
+  },
+  'po.receive': {
+    cap: 'inventory', edit: true,
+    run: (s, h, a) => {
+      const po = byId(s.purchaseOrders, a.id);
+      if (!po || !['sent', 'partial'].includes(po.status)) return fail('This order isn’t awaiting delivery.');
+      let any = false;
+      po.items.forEach((it, i) => {
+        const q = Math.min(it.qty - it.received, Math.max(0, Math.round(Number(a.qtys?.[i]) || 0)));
+        if (!q) return;
+        any = true;
+        it.received += q;
+        const p = byId(s.products, it.productId);
+        p.stock += q; p.cost = it.cost;
+        s.stockMoves.unshift({ id: uid('sm'), ts: nowTs(), productId: p.id, qty: q, reason: 'delivery', ref: po.number, by: h.user.id });
+      });
+      if (!any) return fail('Enter at least one received quantity.');
+      po.status = po.items.every((it) => it.received >= it.qty) ? 'received' : 'partial';
+      h.audit('po.receive', po.number, '—', po.status);
+      return {};
+    },
+  },
+
+  /* ---- Marketing ---- */
+  'automation.toggle': { cap: 'marketing', edit: true, run: (s, h, a) => { s.automations = { ...(s.automations || {}), [str(a.key, 20)]: !!a.on }; h.audit('automation.toggle', a.key, '—', a.on ? 'on' : 'off'); return {}; } },
+  'promo.toggle': { cap: 'marketing', edit: true, run: (s, h, a) => { const p = byId(s.promotions, a.id); if (!p) return fail('Not found.'); p.active = !p.active; h.audit('promo.toggle', p.code, !p.active, p.active); return {}; } },
+  'promo.create': {
+    cap: 'marketing', edit: true,
+    run: (s, h, a) => {
+      const code = str(a.code, 20).toUpperCase().replace(/[^A-Z0-9]/g, '');
+      const value = Number(a.value);
+      if (code.length < 3) return fail('Codes need at least 3 letters or numbers.');
+      if (s.promotions.some((p) => p.code === code)) return fail('That code already exists.');
+      if (!(value > 0) || (a.type === 'percent' && value > 100)) return fail('Enter a valid discount.');
+      if (!isDate(a.ends) || a.ends < h.now.today) return fail('Choose an end date in the future.');
+      s.promotions.unshift({ id: uid('pm'), code, type: a.type === 'fixed' ? 'fixed' : 'percent', value, desc: str(a.desc, 120) || code, limit: Math.max(0, Math.round(Number(a.limit) || 0)), ends: a.ends, uses: 0, active: true });
+      h.audit('promo.create', code);
+      return {};
+    },
+  },
+  'review.followUp': { cap: 'marketing', edit: true, run: (s, h, a) => { const r = byId(s.reviews, a.id); if (!r) return fail('Not found.'); r.followedUp = true; r.followedUpBy = h.user.id; return {}; } },
+  'campaign.send': {
+    cap: 'marketing', edit: true,
+    run: (s, h, a) => {
+      const message = str(a.message, 1000);
+      if (!str(a.name) || !message) return fail('Add a name and a message.');
+      if (!['WhatsApp', 'SMS', 'Email'].includes(a.channel)) return fail('Choose a channel.');
+      const audience = campaignAudience(s, a.segment, a.channel, h.now.today);
+      if (!audience.length) return fail('No opted-in clients in this segment.');
+      (s.campaigns ||= []).unshift({ id: uid('cp'), name: str(a.name, 80), segment: a.segment, channel: a.channel, message, sent: audience.length, ts: nowTs(), by: h.user.id });
+      audience.forEach((c) => logMessage(s, c, a.channel.toLowerCase(), `Campaign: ${str(a.name, 80)}`));
+      h.audit('campaign.send', str(a.name, 80), '—', `${audience.length} recipients`);
+      return { sent: audience.length };
+    },
+  },
+
+  /* ---- Finance & settings ---- */
+  'expense.add': {
+    cap: 'finance', edit: true,
+    run: (s, h, a) => {
+      const amount = Math.round(Number(a.amount));
+      if (!isDate(a.date) || !(amount > 0) || !str(a.category)) return fail('Enter a date, category and amount.');
+      s.expenses.unshift({ id: uid('ex'), date: a.date, category: str(a.category, 40), amount, note: str(a.note, 120), by: h.user.id });
+      h.audit('expense.add', str(a.category, 40), '—', naira(amount));
+      return {};
+    },
+  },
+  'settings.save': {
+    cap: 'settings',
+    run: (s, h, a) => {
+      const NUM = ['minNoticeMins', 'maxAdvanceDays', 'bufferMins', 'slotInterval', 'holdMins', 'maxTreatmentMins', 'noShowAfterMins', 'depositPct', 'freeCancelHours', 'noShowsForPrepay', 'serviceCommission', 'retailCommission', 'frontDeskDiscountLimit', 'refundWithoutManager', 'pointsPerThousand', 'pointValue', 'vatPct', 'giftCardMonths', 'packageMonths'];
+      const BOOL = ['vatEnabled', 'autoNoShow'];
+      let n = 0;
+      for (const [k, v] of Object.entries(a.changes || {})) {
+        if (NUM.includes(k)) { const x = Number(v); if (!(x >= 0)) return fail(`Invalid value for ${k}.`); h.audit('settings.change', k, s.settings[k], x); s.settings[k] = x; n += 1; }
+        else if (BOOL.includes(k)) { h.audit('settings.change', k, s.settings[k], !!v); s.settings[k] = !!v; n += 1; }
+      }
+      return { changed: n };
+    },
+  },
+};
+
+/** Server-side guard used before running an action. Returns an error string or null. */
+export function permissionError(def, s, user, args) {
+  if (!def) return 'Unknown action.';
+  if (def.cap) {
+    const lvl = access(user.role, def.cap);
+    if (lvl === 'none' || lvl === 'view' || lvl === 'flags') return 'You don’t have permission to do that.';
+    if (def.edit && lvl === 'own') return 'You don’t have permission to do that.';
+  }
+  return def.check ? def.check(s, user, args) : null;
+}
+
+export { findSlots };

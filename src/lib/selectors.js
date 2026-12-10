@@ -1,0 +1,144 @@
+import { useMemo } from 'react';
+import { useStore } from '../store/store';
+import { addDays, diffDays, fmtTime, isoDate, naira, sum } from './format.js';
+import { ACTIVE } from './availability.js';
+import { can } from './permissions.js';
+
+export const saleNet = (s) => s.subtotal - s.discount - (s.refunded || 0);
+export const saleService = (s) => sum(s.items.filter((i) => i.kind === 'service'), (i) => i.price * i.qty);
+export const saleRetail = (s) => sum(s.items.filter((i) => i.kind !== 'service'), (i) => i.price * i.qty);
+export const ORDER_COUNTED = ['paid', 'packed', 'dispatched', 'delivered'];
+export const orderNet = (o) => sum(o.items, (i) => i.price * i.qty);
+
+/** Section 11 KPIs for a date range (inclusive). */
+export function computeKpis(state, from, to) {
+  const inR = (d) => d >= from && d <= to;
+  const sales = state.sales.filter((s) => inR(s.date));
+  const orders = state.orders.filter((o) => ORDER_COUNTED.includes(o.status) && inR(isoDate(o.createdAt)));
+  const bookings = state.bookings.filter((b) => inR(b.date));
+  const completed = bookings.filter((b) => b.status === 'completed');
+  const serviceRev = sum(sales, saleService) - sum(sales, (s) => s.discount * (saleService(s) / (s.subtotal || 1))) - sum(sales, (s) => s.refunded || 0);
+  const retailRev = sum(sales, saleRetail) - sum(sales, (s) => s.discount * (saleRetail(s) / (s.subtotal || 1))) + sum(orders, orderNet);
+  const revenue = serviceRev + retailRev;
+  const tips = sum(sales, (s) => s.tip);
+  const visits = new Set(completed.map((b) => `${b.date}|${b.clientId}`)).size;
+
+  const therapists = state.staff.filter((s) => s.role === 'therapist');
+  const availMins = sum(state.shifts.filter((sh) => sh.type === 'work' && inR(sh.date) && therapists.some((t) => t.id === sh.staffId)), (sh) => sh.end - sh.start);
+  const bookedMins = sum(bookings.filter((b) => ACTIVE.includes(b.status)), (b) => b.duration);
+  const decided = bookings.filter((b) => b.status !== 'pending');
+  const noShows = bookings.filter((b) => b.status === 'no_show').length;
+  const cancels = bookings.filter((b) => b.status === 'cancelled').length;
+  const online = bookings.filter((b) => b.source === 'website' || b.source === 'whatsapp').length;
+
+  // Rebooking: service visits where the next appointment was booked at checkout
+  const serviceSales = sales.filter((x) => x.items.some((i) => i.kind === 'service'));
+  const rebooked = serviceSales.filter((x) => x.rebooked).length;
+
+  const clientsInRange = [...new Set(completed.map((b) => b.clientId))];
+  const newClients = clientsInRange.filter((id) => (state.clients.find((c) => c.id === id)?.createdAt ?? '') >= from).length;
+
+  const reviews = state.reviews.filter((r) => inR(r.date));
+  const promoters = reviews.filter((r) => r.score >= 9).length;
+  const detractors = reviews.filter((r) => r.score <= 6).length;
+  const backbarCost = sum(completed, (b) => sum(state.services.find((s) => s.id === b.serviceId)?.recipe ?? [], (r) => r.qty * (state.products.find((p) => p.id === r.productId)?.cost ?? 0)));
+
+  return {
+    revenue, serviceRev, retailRev, tips, visits,
+    avgTicket: visits ? revenue / visits : 0,
+    utilization: availMins ? (bookedMins / availMins) * 100 : 0,
+    revpath: availMins ? serviceRev / (availMins / 60) : 0,
+    retailRatio: serviceRev ? (retailRev / serviceRev) * 100 : 0,
+    rebooking: serviceSales.length ? (rebooked / serviceSales.length) * 100 : 0,
+    noShowRate: decided.length ? (noShows / decided.length) * 100 : 0,
+    cancelRate: decided.length ? (cancels / decided.length) * 100 : 0,
+    onlineShare: bookings.length ? (online / bookings.length) * 100 : 0,
+    bookings: bookings.length, noShows, cancels,
+    newClients, returningClients: clientsInRange.length - newClients,
+    nps: reviews.length ? Math.round(((promoters - detractors) / reviews.length) * 100) : 0,
+    backbarPct: serviceRev ? (backbarCost / serviceRev) * 100 : 0,
+    giftLiability: sum(state.giftCards.filter((g) => g.status === 'active'), (g) => g.balance),
+    orders: orders.length,
+  };
+}
+
+export function revenueByDay(state, from, to) {
+  const out = [];
+  for (let d = from; d <= to; d = addDays(d, 1)) {
+    const k = computeDay(state, d);
+    out.push({ date: d, ...k });
+  }
+  return out;
+}
+function computeDay(state, d) {
+  const sales = state.sales.filter((s) => s.date === d);
+  const orders = state.orders.filter((o) => ORDER_COUNTED.includes(o.status) && isoDate(o.createdAt) === d);
+  return { revenue: sum(sales, saleNet) + sum(orders, orderNet), service: sum(sales, saleService), retail: sum(sales, saleRetail) + sum(orders, orderNet) };
+}
+
+/** Live operational alerts and nav badge counts. */
+export function useAlerts() {
+  const { state, now, role, user } = useStore();
+  return useMemo(() => {
+    const list = [];
+    const add = (a) => list.push(a);
+    const { today, mins } = now;
+    const C = Object.fromEntries(state.clients.map((c) => [c.id, c]));
+    const S = Object.fromEntries(state.services.map((s) => [s.id, s]));
+
+    const todays = state.bookings.filter((b) => b.date === today);
+    todays.filter((b) => ['booked', 'confirmed'].includes(b.status) && mins > b.start).forEach((b) => {
+      const late = mins - b.start;
+      add({ id: `late_${b.id}`, tone: late >= state.settings.noShowAfterMins ? 'critical' : 'warn', title: late >= state.settings.noShowAfterMins ? `${C[b.clientId]?.name} not arrived — mark no-show?` : `${C[b.clientId]?.name} running ${late} min late`, detail: `${S[b.serviceId]?.name} · ${fmtTime(b.start)}`, to: `/calendar?booking=${b.id}`, cap: 'bookings' });
+    });
+    const pend = todays.filter((b) => b.status === 'pending');
+    if (pend.length) add({ id: 'pending', tone: 'warn', title: `${pend.length} booking${pend.length > 1 ? 's' : ''} awaiting deposit`, detail: 'Slot held for 10 minutes while the client pays', to: '/front-desk', cap: 'bookings' });
+    const upcoming = todays.filter((b) => ['booked', 'confirmed', 'checked_in'].includes(b.status) && b.start >= mins - 15);
+    const noIntake = upcoming.filter((b) => { const c = C[b.clientId]; return !c?.intake || c.intake.expiresAt < today; });
+    if (noIntake.length) add({ id: 'intake', tone: 'warn', title: `${noIntake.length} arriving client${noIntake.length > 1 ? 's' : ''} need an intake form`, detail: noIntake.slice(0, 3).map((b) => C[b.clientId]?.name).join(', '), to: '/front-desk', cap: 'clients' });
+    const contra = upcoming.filter((b) => S[b.serviceId]?.contraindications?.some((x) => C[b.clientId]?.conditions?.includes(x)));
+    contra.forEach((b) => add({ id: `ci_${b.id}`, tone: 'critical', title: `Contraindication: ${C[b.clientId]?.name}`, detail: `${S[b.serviceId]?.name} — client reported ${C[b.clientId]?.conditions.join(', ')}`, to: `/calendar?booking=${b.id}`, cap: 'health', staffId: b.staffId }));
+
+    const low = state.products.filter((p) => p.stock <= p.reorder);
+    low.forEach((p) => add({ id: `low_${p.id}`, tone: p.stock === 0 ? 'critical' : 'warn', title: p.stock === 0 ? `Out of stock: ${p.name}` : `Low stock: ${p.name}`, detail: `${p.stock} ${p.unit} left · reorder level ${p.reorder}`, to: '/inventory', cap: 'inventory' }));
+    state.products.filter((p) => p.expiresAt && diffDays(p.expiresAt, today) <= 60 && p.stock > 0).forEach((p) =>
+      add({ id: `exp_${p.id}`, tone: 'warn', title: `Expiring soon: ${p.name}`, detail: `Batch expires in ${diffDays(p.expiresAt, today)} days`, to: '/inventory', cap: 'inventory' }));
+
+    const lastJ = [...state.wetLogs].filter((l) => l.area === 'Jacuzzi').sort((a, b) => b.ts - a.ts)[0];
+    if (lastJ && (lastJ.chlorine < 1 || lastJ.chlorine > 3 || lastJ.ph < 7.2 || lastJ.ph > 7.8)) add({ id: 'wet_j', tone: 'critical', title: 'Jacuzzi chlorine out of range', detail: `Last reading ${lastJ.chlorine} ppm (target 1–3)`, to: '/rooms', cap: 'rooms' });
+    const lastS = [...state.wetLogs].filter((l) => l.area === 'Steam room').sort((a, b) => b.ts - a.ts)[0];
+    if (lastS && lastS.temp < 40) add({ id: 'wet_s', tone: 'warn', title: 'Steam room below temperature', detail: `${lastS.temp}°C (target 40–46°C)`, to: '/rooms', cap: 'rooms' });
+    state.tickets.filter((t) => t.status !== 'fixed' && t.priority === 'high').forEach((t) => add({ id: `tk_${t.id}`, tone: 'warn', title: t.title, detail: 'High-priority maintenance ticket', to: '/rooms', cap: 'rooms' }));
+
+    const unassigned = state.conversations.filter((c) => c.status === 'open' && !c.assignee);
+    if (unassigned.length) add({ id: 'inbox', tone: 'warn', title: `${unassigned.length} WhatsApp chat${unassigned.length > 1 ? 's' : ''} unassigned`, detail: 'Assign to a team member', to: '/inbox', cap: 'inbox' });
+    const toPack = state.orders.filter((o) => o.status === 'paid');
+    if (toPack.length) add({ id: 'orders', tone: 'warn', title: `${toPack.length} online order${toPack.length > 1 ? 's' : ''} to pack`, detail: 'Paid and waiting in the fulfilment queue', to: '/orders', cap: 'orders' });
+    const leave = state.leaveRequests.filter((l) => l.status === 'pending').length + state.swaps.filter((s) => s.status === 'pending').length;
+    if (leave) add({ id: 'leave', tone: 'info', title: `${leave} leave / shift-swap request${leave > 1 ? 's' : ''}`, detail: 'Waiting for approval', to: '/staff', cap: 'approve' });
+    const lowNps = state.reviews.filter((r) => r.score <= 6 && !r.followedUp);
+    if (lowNps.length) add({ id: 'nps', tone: 'critical', title: `${lowNps.length} unhappy client${lowNps.length > 1 ? 's' : ''} to follow up`, detail: lowNps.slice(0, 2).map((r) => `${C[r.clientId]?.name} (${r.score}/10)`).join(', '), to: '/marketing', cap: 'marketing' });
+    const failed = state.credits.filter((c) => c.status === 'payment_failed');
+    if (failed.length) add({ id: 'mfail', tone: 'warn', title: `${failed.length} membership payment failed`, detail: failed.map((f) => C[f.clientId]?.name).join(', '), to: '/memberships', cap: 'memberships' });
+    if (mins >= 20 * 60 + 30 && !state.cashups.some((c) => c.date === today)) add({ id: 'cashup', tone: 'warn', title: 'Cash-up not done', detail: 'Run end-of-day cash-up before closing', to: '/front-desk?tab=cashup', cap: 'payments' });
+
+    // Filter by what the current role may see
+    const visibleTo = (a) => !a.cap || (can(role, a.cap) && (!a.staffId || role !== 'therapist' || a.staffId === user.id));
+    const visible = list.filter(visibleTo);
+    const order = { critical: 0, warn: 1, info: 2 };
+    visible.sort((a, b) => order[a.tone] - order[b.tone]);
+
+    return {
+      list: visible,
+      counts: {
+        inbox: state.conversations.filter((c) => c.status === 'open' && c.unread > 0).length,
+        orders: toPack.length,
+        staff: leave,
+        rooms: state.rooms.filter((r) => r.status === 'needs_cleaning').length + state.tickets.filter((t) => t.status !== 'fixed' && t.priority === 'high').length,
+        stock: low.length,
+      },
+    };
+  }, [state, now, role, user]);
+}
+
+export const money = naira;
