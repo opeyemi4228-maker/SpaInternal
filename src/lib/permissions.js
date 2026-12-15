@@ -29,6 +29,12 @@ const M = {
   orders:       { owner: 'full', manager: 'full', frontdesk: 'full', therapist: 'none', attendant: 'none', inventory: 'full', accountant: 'view' },
   memberships:  { owner: 'full', manager: 'full', frontdesk: 'full', therapist: 'none', attendant: 'none', inventory: 'none', accountant: 'view' },
   marketing:    { owner: 'full', manager: 'full', frontdesk: 'view', therapist: 'none', attendant: 'none', inventory: 'none', accountant: 'none' },
+  /* ESB Brand: the whole brand and its branches */
+  brand:        { owner: 'full', manager: 'view', frontdesk: 'none', therapist: 'none', attendant: 'none', inventory: 'none', accountant: 'view' },
+  derma:        { owner: 'full', manager: 'full', frontdesk: 'view', therapist: 'view', attendant: 'none', inventory: 'view', accountant: 'view' },
+  production:   { owner: 'full', manager: 'full', frontdesk: 'none', therapist: 'none', attendant: 'none', inventory: 'full', accountant: 'view' },
+  dental:       { owner: 'full', manager: 'view', frontdesk: 'none', therapist: 'none', attendant: 'none', inventory: 'none', accountant: 'view' },
+  institute:    { owner: 'full', manager: 'full', frontdesk: 'own', therapist: 'none', attendant: 'none', inventory: 'none', accountant: 'view' },
 };
 
 export const access = (role, cap) => M[cap]?.[role] ?? 'none';

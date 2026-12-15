@@ -116,6 +116,11 @@ export function useAlerts() {
     if (toPack.length) add({ id: 'orders', tone: 'warn', title: `${toPack.length} online order${toPack.length > 1 ? 's' : ''} to pack`, detail: 'Paid and waiting in the fulfilment queue', to: '/orders', cap: 'orders' });
     const leave = state.leaveRequests.filter((l) => l.status === 'pending').length + state.swaps.filter((s) => s.status === 'pending').length;
     if (leave) add({ id: 'leave', tone: 'info', title: `${leave} leave / shift-swap request${leave > 1 ? 's' : ''}`, detail: 'Waiting for approval', to: '/staff', cap: 'approve' });
+    const requests = (state.accessRequests || []).filter((r) => r.status === 'pending');
+    const signups = requests.filter((r) => r.kind === 'signup');
+    const resets = requests.filter((r) => r.kind === 'reset');
+    if (signups.length) add({ id: 'access', tone: 'warn', title: `${signups.length} access request${signups.length > 1 ? 's' : ''} to review`, detail: signups.slice(0, 3).map((r) => r.name).join(', '), to: '/settings?tab=roles', cap: 'settings' });
+    if (resets.length) add({ id: 'resets', tone: 'warn', title: `${resets.length} password reset${resets.length > 1 ? 's' : ''} requested`, detail: resets.slice(0, 3).map((r) => r.name).join(', '), to: '/settings?tab=roles', cap: 'settings' });
     const lowNps = state.reviews.filter((r) => r.score <= 6 && !r.followedUp);
     if (lowNps.length) add({ id: 'nps', tone: 'critical', title: `${lowNps.length} unhappy client${lowNps.length > 1 ? 's' : ''} to follow up`, detail: lowNps.slice(0, 2).map((r) => `${C[r.clientId]?.name} (${r.score}/10)`).join(', '), to: '/marketing', cap: 'marketing' });
     const failed = state.credits.filter((c) => c.status === 'payment_failed');

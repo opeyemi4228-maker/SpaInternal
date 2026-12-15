@@ -1,7 +1,9 @@
 /**
- * Rejuvenating Spa — Operations Platform API.
+ * ESB Brand: internal operations API (Derma, Skincare Kitchen, Rejuvenating Spa, Dental Clinic, Skin Institute).
  *
- *   POST /api/login            { email, password }        -> sets an HttpOnly session cookie
+ *   POST /api/login            { email, password, remember? } -> sets an HttpOnly session cookie
+ *   POST /api/signup           { name, email, phone, role, password, note } -> access request for the owner
+ *   POST /api/forgot           { email }                  -> password-reset request for the owner
  *   POST /api/logout
  *   GET  /api/config                                       -> demo accounts (demo mode only)
  *   GET  /api/state                                        -> everything this user may see, plus the revision
@@ -11,8 +13,9 @@
  *   GET  /api/admin/export                                 -> owner: full JSON export (no secrets)
  *   POST /api/admin/reset                                  -> owner, demo mode: fresh sample data
  *
- * Environment: PORT (8787), DB_FILE (data/spa.db), DEMO (1 = sample data and demo logins),
- *              OWNER_EMAIL / OWNER_PASSWORD (first run with DEMO=0), SERVE_DIST (1 = serve the built app).
+ * Environment: PORT (3000), DB_FILE (data/spa.db), DEMO (1 = sample data and demo logins),
+ *              OWNER_EMAIL / OWNER_PASSWORD (first run with DEMO=0), NODE_ENV (production = serve the
+ *              built Next.js app from .next/), NEXT (0 = API only, no web app).
  */
 import express from 'express';
 import { randomBytes } from 'node:crypto';
@@ -21,16 +24,17 @@ import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { openDb, Engine } from './engine.js';
-import { createAuth, hashSecret, verifySecret } from './auth.js';
+import { createAuth, hashSecret, verifySecret, Limiter } from './auth.js';
 import { viewState, viewOps, viewEntity, viewContext } from './redact.js';
 import { buildSeed } from '../src/data/seed.js';
+import { migrateEsb } from '../src/data/esb.js';
 import { ACTIONS, permissionError, setBookingStatus } from '../src/store/actions.js';
 import { getNow, nowTs } from '../src/lib/clock.js';
 import { uid } from '../src/lib/format.js';
 import { can } from '../src/lib/permissions.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const PORT = Number(process.env.PORT || 8787);
+const PORT = Number(process.env.PORT || 3000);
 const DEMO = process.env.DEMO !== '0';
 const DEMO_PASSWORD = 'spa-demo-2026';
 const DEMO_PINS = { owner: '1357', manager: '2468' };
@@ -44,6 +48,7 @@ const SYSTEM = { id: 'system', name: 'System', role: 'owner' };
 /* ---------------- Seeding ---------------- */
 function prepareSeed() {
   const s = buildSeed();
+  migrateEsb(s, { today: getNow().today, demo: DEMO });
   const ownerPassword = process.env.OWNER_PASSWORD;
   if (!DEMO && (!ownerPassword || ownerPassword.length < 10)) {
     console.error('First run with DEMO=0 needs OWNER_PASSWORD (10+ characters) and optionally OWNER_EMAIL.');
@@ -62,12 +67,23 @@ function prepareSeed() {
   s.proposals ||= [];
   s.campaigns ||= [];
   s.stockMoves ||= [];
+  s.accessRequests ||= [];
   return s;
 }
 
 if (!engine.load()) {
   console.log('Empty database: creating sample data…');
   engine.replaceAll(prepareSeed());
+}
+engine.state.accessRequests ||= []; // databases created before access requests existed
+{
+  // Databases created before ESB Brand: add the brand, its five branches and their records.
+  const draft = structuredClone(engine.state);
+  const staffSecret = () => ({ passwordHash: hashSecret(DEMO ? DEMO_PASSWORD : randomBytes(18).toString('base64url')) });
+  if (migrateEsb(draft, { today: getNow().today, demo: DEMO, staffSecret })) {
+    engine.commit(draft, { by: 'system', action: 'esb.migrate' });
+    console.log('Upgraded the database to ESB Brand (5 branches).');
+  }
 }
 console.log(`Loaded ${engine.state.bookings.length} bookings, ${engine.state.clients.length} clients from ${DB_FILE}`);
 
@@ -177,13 +193,73 @@ app.get('/api/config', (req, res) => {
 });
 
 app.post('/api/login', (req, res) => {
-  const r = auth.login(req, res, req.body?.email, req.body?.password);
+  const r = auth.login(req, res, req.body?.email, req.body?.password, req.body?.remember === true);
   if (r.error) return res.status(r.status).json({ error: r.error });
   runSystem((s, h) => { h.audit('user.login', r.staff.name); s.audit[0].userId = r.staff.id; return 1; }, 'login');
   res.json({ user: me(r.staff) });
 });
 
 app.post('/api/logout', (req, res) => { auth.logout(req, res); res.json({ ok: true }); });
+
+/* ---------------- Access requests (no sign-in needed) ----------------
+ * Nobody can create their own account: a request waits for the owner, who confirms the rank.
+ * Both endpoints answer the same way whether or not the email already has an account,
+ * so they can't be used to find out who works here. */
+const SIGNUP_ROLES = ['manager', 'frontdesk', 'therapist', 'attendant', 'inventory', 'accountant'];
+const requestsByIp = new Limiter(8, 60 * 60000);
+const clean = (v, max) => String(v ?? '').trim().slice(0, max);
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+app.post('/api/signup', (req, res) => {
+  const ip = req.ip || 'local';
+  if (requestsByIp.blocked(ip)) return res.status(429).json({ error: 'Too many requests from this device. Try again in an hour.' });
+  const b = req.body || {};
+  const name = clean(b.name, 80);
+  const email = clean(b.email, 120).toLowerCase();
+  const phone = clean(b.phone, 30);
+  const note = clean(b.note, 300);
+  const password = String(b.password ?? '');
+  const errors = {};
+  if (name.length < 2) errors.name = 'Enter your full name.';
+  if (!EMAIL_RE.test(email)) errors.email = 'Enter a valid email address.';
+  if (phone && !/^[+\d][\d\s()-]{6,}$/.test(phone)) errors.phone = 'Enter a valid phone number.';
+  if (!SIGNUP_ROLES.includes(b.role)) errors.role = 'Choose the role you work in.';
+  if (password.length < 8) errors.password = 'Use at least 8 characters.';
+  else if (password.length > 200) errors.password = 'That password is too long.';
+  if (Object.keys(errors).length) return res.status(400).json({ error: 'Check the highlighted fields.', errors });
+  requestsByIp.fail(ip);
+
+  const taken = engine.state.staff.some((s) => s.email.toLowerCase() === email);
+  if (!taken) {
+    const passwordHash = hashSecret(password);
+    runSystem((s, h) => {
+      const fields = { name, email, phone, role: b.role, note, passwordHash, createdAt: nowTs() };
+      const prev = s.accessRequests.find((r) => r.kind === 'signup' && r.status === 'pending' && r.email === email);
+      if (prev) Object.assign(prev, fields); // a second request replaces the first
+      else s.accessRequests.unshift({ id: uid('ar'), kind: 'signup', status: 'pending', ...fields });
+      h.audit('access.request', `${name} (${b.role})`, '—', email);
+      return 1;
+    }, 'access-request');
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/forgot', (req, res) => {
+  const ip = req.ip || 'local';
+  if (requestsByIp.blocked(ip)) return res.status(429).json({ error: 'Too many requests from this device. Try again in an hour.' });
+  const email = clean(req.body?.email, 120).toLowerCase();
+  if (!EMAIL_RE.test(email)) return res.status(400).json({ error: 'Enter a valid email address.', errors: { email: 'Enter a valid email address.' } });
+  requestsByIp.fail(ip);
+  const st = engine.state.staff.find((s) => s.active && s.email.toLowerCase() === email);
+  if (st && !engine.state.accessRequests.some((r) => r.kind === 'reset' && r.status === 'pending' && r.staffId === st.id)) {
+    runSystem((s, h) => {
+      s.accessRequests.unshift({ id: uid('ar'), kind: 'reset', status: 'pending', staffId: st.id, name: st.name, email: st.email, role: st.role, createdAt: nowTs() });
+      h.audit('access.reset-request', st.name, '—', 'Password reset requested');
+      return 1;
+    }, 'reset-request');
+  }
+  res.json({ ok: true });
+});
 
 app.get('/api/me', requireUser, (req, res) => res.json({ user: me(req.user) }));
 
@@ -266,11 +342,19 @@ app.post('/api/admin/reset', requireUser, (req, res) => {
 
 app.use('/api', (req, res) => res.status(404).json({ error: 'Not found.' }));
 
-/* ---------------- The built app (production) ---------------- */
-const DIST = join(ROOT, 'dist');
-if (process.env.SERVE_DIST === '1' && existsSync(DIST)) {
-  app.use(express.static(DIST, { index: false, maxAge: '1h', setHeaders: (res, p) => { if (p.includes('/assets/')) res.setHeader('Cache-Control', 'public, max-age=31536000, immutable'); } }));
-  app.get('/{*path}', (req, res) => res.sendFile(join(DIST, 'index.html')));
+/* ---------------- The web app (Next.js) ---------------- */
+// Everything that is not /api is rendered by Next.js. NEXT=0 runs the API alone.
+if (process.env.NEXT !== '0') {
+  const { default: next } = await import('next');
+  const dev = process.env.NODE_ENV !== 'production';
+  if (!dev && !existsSync(join(ROOT, '.next', 'BUILD_ID'))) {
+    console.error('No production build found. Run "npm run build" first (or use "npm run dev").');
+    process.exit(1);
+  }
+  const web = next({ dev, dir: ROOT, port: PORT, hostname: 'localhost', turbopack: dev });
+  await web.prepare();
+  const handle = web.getRequestHandler();
+  app.use((req, res) => handle(req, res));
 }
 
 app.use((err, req, res, next) => {
@@ -279,7 +363,7 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: 'Server error.' });
 });
 
-const server = app.listen(PORT, () => console.log(`Spa Operations API on http://localhost:${PORT}${DEMO ? '  (demo mode)' : ''}`));
+const server = app.listen(PORT, () => console.log(`Rejuvenating Spa Operations on http://localhost:${PORT}${process.env.NODE_ENV === 'production' ? '' : '  (development)'}${DEMO ? '  (demo mode)' : ''}`));
 const shutdown = () => { for (const c of streams) c.res.end(); server.close(() => { db.close(); process.exit(0); }); setTimeout(() => process.exit(0), 2000).unref(); };
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);

@@ -1,8 +1,7 @@
 /* Dashboard building blocks: KPI tiles, smooth area chart, segmented gauge,
-   progress ring, sparkline and the "needs attention" carousel. */
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
-import { AlertTriangle, ArrowDownRight, ArrowRight, ArrowUpRight, ChevronLeft, ChevronRight, Clock, Info, PackageX, ShieldCheck } from 'lucide-react';
+   progress ring and sparkline. */
+import { useId, useLayoutEffect, useRef, useState } from 'react';
+import { ArrowDownRight, ArrowUpRight, Info } from 'lucide-react';
 
 export function useWidth(initial = 600) {
   const ref = useRef(null);
@@ -70,17 +69,15 @@ export function KpiCard({ label, sub, help, value, delta, invert, unit, deltaTit
   return (
     <Tag className={`dx-card dx-kpi ${onClick ? 'clickable' : ''}`} onClick={onClick}>
       <div className="dx-kpi-top">
-        {Icon && <span className="dx-kpi-icon"><Icon size={17} strokeWidth={1.9} /></span>}
-        <div style={{ minWidth: 0 }}>
-          <div className="dx-kpi-label">{label}{help && <Help text={help} />}</div>
-          {sub && <div className="dx-kpi-sub">{sub}</div>}
-        </div>
+        <div className="dx-kpi-label">{label}{help && <Help text={help} />}</div>
+        {Icon && <span className="dx-kpi-icon"><Icon size={16} strokeWidth={2} /></span>}
       </div>
-      <div className="dx-kpi-row">
-        <div className="dx-kpi-value num">{value}</div>
-        <DeltaPill value={delta} invert={invert} unit={unit} title={deltaTitle} />
+      <div className="dx-kpi-value num">{value}</div>
+      <div className="dx-kpi-foot">
+        {delta !== undefined && <DeltaPill value={delta} invert={invert} unit={unit} title={deltaTitle} />}
+        {sub && <span className="dx-kpi-sub">{sub}</span>}
       </div>
-      {spark && <Sparkline values={spark} />}
+      {spark && <Sparkline values={spark} height={32} />}
     </Tag>
   );
 }
@@ -180,7 +177,7 @@ export function AreaChart({ data, format, height = 260, ariaLabel, showPrev, pre
 
 /** 270° segmented gauge. segments: [{ key, label, value, color }] */
 export function Gauge({ segments, total, center, sub, size = 232 }) {
-  const stroke = 16;
+  const stroke = Math.max(10, Math.round(size * 0.068));
   const r = size / 2 - stroke;
   const c = size / 2;
   const start = 135;
@@ -229,56 +226,6 @@ export function Ring({ value, size = 44, stroke = 4.5, tone }) {
 }
 
 /** Paged cards for live alerts, two at a time on wide cards. */
-export function AttentionDeck({ alerts }) {
-  const [ref, w] = useWidth(400);
-  const per = w >= 520 ? 2 : 1;
-  const pages = Math.max(1, Math.ceil(alerts.length / per));
-  const [page, setPage] = useState(0);
-  useEffect(() => { if (page > pages - 1) setPage(pages - 1); }, [page, pages]);
-  const shown = alerts.slice(page * per, page * per + per);
-  const critical = alerts.filter((a) => a.tone === 'critical').length;
-  return (
-    <div className="dx-card dx-attn" ref={ref}>
-      <div className="dx-card-head">
-        <div>
-          <div className="dx-title">Needs attention <Help text="Live issues for your role: late arrivals, health flags, low stock, unassigned chats and approvals." /></div>
-          <div className="dx-sub">{alerts.length ? `${alerts.length} open${critical ? ` · ${critical} urgent` : ''}` : 'Everything is running smoothly'}</div>
-        </div>
-        {pages > 1 && (
-          <div className="dx-pager">
-            <button className="dx-icon-btn" onClick={() => setPage((p) => (p - 1 + pages) % pages)} aria-label="Previous alerts"><ChevronLeft size={16} /></button>
-            <button className="dx-icon-btn" onClick={() => setPage((p) => (p + 1) % pages)} aria-label="Next alerts"><ChevronRight size={16} /></button>
-          </div>
-        )}
-      </div>
-      {alerts.length ? (
-        <>
-          <div className="dx-attn-grid" style={{ gridTemplateColumns: `repeat(${per}, minmax(0, 1fr))` }} aria-live="polite">
-            {shown.map((a) => (
-              <Link key={a.id} to={a.to} className={`dx-attn-card ${a.tone}`}>
-                <span className="dx-attn-icon">{a.id.startsWith('low') ? <PackageX size={16} /> : a.id.startsWith('late') ? <Clock size={16} /> : <AlertTriangle size={16} />}</span>
-                <div className="dx-attn-title">{a.title}</div>
-                <div className="dx-attn-detail">{a.detail}</div>
-                <span className="dx-attn-go">Open <ArrowRight size={13} /></span>
-              </Link>
-            ))}
-          </div>
-          {pages > 8 && <div className="dx-count num">{page + 1} / {pages}</div>}
-          {pages > 1 && pages <= 8 && (
-            <div className="dx-dots" role="tablist" aria-label="Alert pages">
-              {Array.from({ length: pages }, (_, i) => (
-                <button key={i} role="tab" aria-selected={i === page} aria-label={`Page ${i + 1} of ${pages}`} className={i === page ? 'on' : ''} onClick={() => setPage(i)} />
-              ))}
-            </div>
-          )}
-        </>
-      ) : (
-        <div className="dx-allclear"><ShieldCheck size={22} /> All clear — nothing needs you right now.</div>
-      )}
-    </div>
-  );
-}
-
 /* ---------- geometry ---------- */
 
 function polar(cx, cy, r, deg) {
@@ -333,4 +280,78 @@ export function smoothPath(p) {
     d += ` C${p[i][0] + h},${p[i][1] + t[i] * h} ${p[i + 1][0] - h},${p[i + 1][1] - t[i + 1] * h} ${p[i + 1][0]},${p[i + 1][1]}`;
   }
   return d;
+}
+
+/** Daily bars with a tick for the same day in the previous period. Partial bars (today) are hatched. */
+export function BarChart({ data, format, height = 280, ariaLabel, prevLabel = 'Previous period' }) {
+  const [ref, w] = useWidth();
+  const [hover, setHover] = useState(null);
+  const pid = useId().replace(/:/g, '');
+  const n = data.length;
+  const pad = { l: 58, r: 6, t: 18, b: 30 };
+  const step = niceStep(Math.max(1, ...data.flatMap((d) => [d.value ?? 0, d.prev ?? 0])) / 4);
+  const top = step * 4;
+  const iw = Math.max(10, w - pad.l - pad.r);
+  const ih = height - pad.t - pad.b;
+  const slot = iw / Math.max(1, n);
+  const bw = Math.max(4, Math.min(30, slot * 0.6));
+  const cx = (i) => pad.l + slot * i + slot / 2;
+  const y = (v) => pad.t + ih - (Math.max(0, v) / top) * ih;
+  const ticks = [0, 1, 2, 3, 4].map((k) => k * step);
+  const every = Math.max(1, Math.ceil(n / Math.max(1, Math.floor(iw / 58))));
+  const onKey = (e) => {
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      e.preventDefault();
+      const s = e.key === 'ArrowRight' ? 1 : -1;
+      setHover((h) => Math.max(0, Math.min(n - 1, (h ?? (s > 0 ? -1 : n)) + s)));
+    }
+    if (e.key === 'Escape') setHover(null);
+  };
+  const h = hover != null ? data[hover] : null;
+  const d = h && h.prev > 0 && h.value != null ? ((h.value - h.prev) / h.prev) * 100 : null;
+  return (
+    <div ref={ref} className="dx-chart dx-bars" style={{ height }}>
+      <svg width={w} height={height} role="img" aria-label={ariaLabel} tabIndex={0} onKeyDown={onKey} onBlur={() => setHover(null)} onMouseLeave={() => setHover(null)}>
+        <defs>
+          <pattern id={`hatch${pid}`} width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+            <rect width="6" height="6" className="dx-bar-hatch-bg" />
+            <line x1="0" y1="0" x2="0" y2="6" className="dx-bar-hatch" strokeWidth="3" />
+          </pattern>
+        </defs>
+        {ticks.map((t) => (
+          <g key={t}>
+            <line className="dx-gridline" x1={pad.l} x2={w - pad.r} y1={y(t)} y2={y(t)} />
+            <text className="dx-axis" x={pad.l - 12} y={y(t) + 4} textAnchor="end">{format(t, { compact: true })}</text>
+          </g>
+        ))}
+        {data.map((p, i) => {
+          const on = hover === i;
+          const v = p.value ?? 0;
+          return (
+            <g key={i} onMouseEnter={() => setHover(i)} onTouchStart={() => setHover(i)}>
+              <rect x={pad.l + slot * i} y={pad.t} width={slot} height={ih} fill="transparent" />
+              <rect x={cx(i) - bw / 2} y={pad.t} width={bw} height={ih} rx={Math.min(8, bw / 2)} className={`dx-bar-track ${on ? 'on' : ''}`} />
+              {v > 0 && <rect x={cx(i) - bw / 2} y={y(v)} width={bw} height={pad.t + ih - y(v)} rx={Math.min(8, bw / 2)}
+                className={`dx-bar-fill ${on ? 'on' : ''} ${p.partial ? 'partial' : ''}`} fill={p.partial ? `url(#hatch${pid})` : undefined} />}
+              {p.prev != null && <line x1={cx(i) - bw / 2 - 4} x2={cx(i) + bw / 2 + 4} y1={y(p.prev)} y2={y(p.prev)} className="dx-bar-prev" />}
+              {((i % every === 0 && n - 1 - i >= every) || i === n - 1) && (
+                <text className={`dx-axis ${on ? 'on' : ''}`} x={cx(i)} y={height - 8} textAnchor="middle">{p.label}</text>
+              )}
+            </g>
+          );
+        })}
+      </svg>
+      {h && (
+        <div className={`dx-tip ${cx(hover) > w * 0.7 ? 'left' : cx(hover) < w * 0.3 ? 'right' : ''}`} style={{ left: cx(hover), top: Math.max(4, y(Math.max(h.value ?? 0, h.prev ?? 0))) }}>
+          <div className="dx-tip-label">{h.sub ?? h.label}{h.partial ? ' · so far' : ''}</div>
+          <div className="dx-tip-value">{h.value == null ? 'Not yet' : format(h.value)}</div>
+          {h.prev != null && (
+            <div className="dx-tip-prev">{prevLabel}: {format(h.prev)}
+              {d != null && <> · <b className={d >= 0 ? 'up' : 'down'}>{d >= 0 ? '+' : '−'}{Math.abs(d).toFixed(0)}%</b></>}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }

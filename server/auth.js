@@ -6,6 +6,8 @@ import { randomBytes, scryptSync, timingSafeEqual, createHash } from 'node:crypt
 
 const COOKIE = 'rjv_session';
 const SESSION_HOURS = 12;
+/** "Remember me": the cookie survives closing the browser and the session lasts 30 days. */
+const REMEMBER_HOURS = 24 * 30;
 
 export function hashSecret(secret) {
   const salt = randomBytes(16);
@@ -25,7 +27,7 @@ const DUMMY = hashSecret(randomBytes(12).toString('hex'));
 const sha = (t) => createHash('sha256').update(t).digest('hex');
 
 /** Counts failures per key inside a sliding window. */
-class Limiter {
+export class Limiter {
   constructor(max, windowMs) { this.max = max; this.windowMs = windowMs; this.hits = new Map(); }
   blocked(key) {
     const now = Date.now();
@@ -62,13 +64,16 @@ export function createAuth(db, engine) {
     return null;
   }
 
+  /** maxAgeSec null = a browser-session cookie, removed when the browser closes. */
   function cookie(res, value, maxAgeSec, secure) {
-    res.setHeader('Set-Cookie', `${COOKIE}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}${secure ? '; Secure' : ''}`);
+    res.setHeader('Set-Cookie', `${COOKIE}=${value}; Path=/; HttpOnly; SameSite=Lax${maxAgeSec == null ? '' : `; Max-Age=${maxAgeSec}`}${secure ? '; Secure' : ''}`);
   }
+  // A remembered session is the only kind whose expiry is more than SESSION_HOURS ahead.
+  const hoursFor = (row) => (row.expires - row.last_seen > (SESSION_HOURS + 1) * 3600000 ? REMEMBER_HOURS : SESSION_HOURS);
 
   return {
     hashSecret,
-    login(req, res, email, password) {
+    login(req, res, email, password, remember = false) {
       const ip = req.ip || 'local';
       const key = String(email || '').trim().toLowerCase();
       if (loginByIp.blocked(ip) || loginByEmail.blocked(key)) return { status: 429, error: 'Too many attempts. Wait 15 minutes and try again.' };
@@ -80,8 +85,9 @@ export function createAuth(db, engine) {
       loginByEmail.clear(key);
       const token = randomBytes(32).toString('base64url');
       const now = Date.now();
-      q.insert.run(sha(token), staff.id, now, now + SESSION_HOURS * 3600000, now, ip, String(req.headers['user-agent'] || '').slice(0, 200));
-      cookie(res, token, SESSION_HOURS * 3600, req.secure);
+      const hours = remember ? REMEMBER_HOURS : SESSION_HOURS;
+      q.insert.run(sha(token), staff.id, now, now + hours * 3600000, now, ip, String(req.headers['user-agent'] || '').slice(0, 200));
+      cookie(res, token, remember ? hours * 3600 : null, req.secure);
       return { staff };
     },
     logout(req, res) {
@@ -98,7 +104,7 @@ export function createAuth(db, engine) {
       if (!row || row.expires < now) { if (row) q.del.run(row.token_hash); return null; }
       const staff = engine.state.staff.find((s) => s.id === row.staff_id);
       if (!staff || !staff.active) return null;
-      if (now - row.last_seen > 60000) q.touch.run(now, now + SESSION_HOURS * 3600000, row.token_hash);
+      if (now - row.last_seen > 60000) q.touch.run(now, now + hoursFor(row) * 3600000, row.token_hash);
       return { staff, tokenHash: row.token_hash };
     },
     revokeSessions(staffId, exceptTokenHash) {

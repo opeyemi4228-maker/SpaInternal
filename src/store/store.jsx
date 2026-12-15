@@ -155,8 +155,8 @@ export function StoreProvider({ children }) {
     return () => { hide(); window.removeEventListener('pagehide', hide); window.removeEventListener('pageshow', show); };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const login = useCallback(async (email, password) => {
-    const { status, data } = await api('login', { email, password });
+  const login = useCallback(async (email, password, remember = false) => {
+    const { status, data } = await api('login', { email, password, remember });
     if (status !== 200) return data.error || 'Sign-in failed.';
     setNotice('');
     await loadState();

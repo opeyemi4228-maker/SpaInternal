@@ -275,6 +275,7 @@ function draftPO(s, h, supplierId, items) {
    ==================================================================== */
 const str = (v, max = 200) => String(v ?? '').trim().slice(0, max);
 const isDate = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v));
+const sum0 = (list = []) => list.reduce((t, x) => t + (Number(x.amount) || 0), 0);
 const roomEditor = (u) => ['owner', 'manager', 'attendant'].includes(u.role);
 const ROOM_STATUS = ['available', 'in_use', 'needs_cleaning', 'out_of_order'];
 const TEMPLATES = { early: [540, 1020], mid: [600, 1140], late: [750, 1260] };
@@ -596,6 +597,50 @@ export const ACTIONS = {
     },
   },
 
+  /* ---- Access requests (from the sign-in page) ---- */
+  'access.approve': {
+    cap: 'settings',
+    run: (s, h, a) => {
+      const r = byId(s.accessRequests || [], a.id);
+      if (!r || r.status !== 'pending') return fail('This request was already handled.');
+      if (r.kind === 'signup') {
+        const ROLES = ['manager', 'frontdesk', 'therapist', 'attendant', 'inventory', 'accountant'];
+        const role = a.role ?? r.role;
+        if (!ROLES.includes(role)) return fail('Choose a role. Owner access can only be given from Users.');
+        if (s.staff.some((x) => x.email.toLowerCase() === r.email)) return fail('Someone already signs in with this email.');
+        if (!r.passwordHash) return fail('This request has no password. Ask them to request access again.');
+        s.staff.push({
+          id: uid('st'), name: r.name, email: r.email, phone: r.phone || '', role, title: str(a.title, 60) || role, active: true,
+          joined: h.now.today, certifications: [], skills: [], commissionPlan: role === 'therapist' ? 'standard' : null,
+          level: role === 'therapist' ? 'Junior' : undefined, pattern: { tmpl: 'mid', start: 600, end: 1140, off: [0] },
+          passwordHash: r.passwordHash,
+        });
+        h.audit('access.approve', `${r.name} (${role})`, r.role, role);
+      } else {
+        const st = byId(s.staff, r.staffId);
+        if (!st) return fail('That user no longer exists.');
+        if (String(a.password ?? '').length < 8) return fail('Set a temporary password of at least 8 characters.');
+        st.passwordHash = h.hashSecret(String(a.password));
+        h.revokeSessions?.(st.id);
+        h.audit('access.reset', st.name, '—', 'Temporary password set');
+      }
+      delete r.passwordHash;
+      Object.assign(r, { status: 'approved', decidedBy: h.user.id, decidedAt: nowTs(), grantedRole: r.kind === 'signup' ? (a.role ?? r.role) : undefined });
+      return {};
+    },
+  },
+  'access.decline': {
+    cap: 'settings',
+    run: (s, h, a) => {
+      const r = byId(s.accessRequests || [], a.id);
+      if (!r || r.status !== 'pending') return fail('This request was already handled.');
+      delete r.passwordHash;
+      Object.assign(r, { status: 'declined', decidedBy: h.user.id, decidedAt: nowTs() });
+      h.audit(r.kind === 'signup' ? 'access.decline' : 'access.reset-dismiss', r.name, '—', 'Declined');
+      return {};
+    },
+  },
+
   /* ---- Catalog ---- */
   'service.save': {
     cap: 'prices', check: (s, u) => (access(u.role, 'prices') === 'full' ? null : 'Only the owner edits services.'),
@@ -609,13 +654,24 @@ export const ACTIONS = {
       if (!sv) {
         const name = str(f.name, 80);
         if (!name || !str(f.category) || !f.skill || !Array.isArray(f.roomTypes) || !f.roomTypes.length) return fail('Name, category, skill and at least one room type are required.');
-        sv = { id: uid('sv'), name, category: str(f.category, 40), skill: f.skill, roomTypes: f.roomTypes, recipe: [], contraindications: [], online: true, deposit: 'none', description: '' };
+        sv = { id: uid('sv'), branchId: byId(s.branches || [], f.branchId) ? f.branchId : 'br_spa', name, category: str(f.category, 40), skill: f.skill, roomTypes: f.roomTypes, recipe: [], contraindications: [], online: true, deposit: 'none', description: '' };
         s.services.push(sv);
         h.audit('service.create', name, '—', naira(price));
       } else if (sv.price !== price) h.audit('price.change', `${sv.name} ${sv.duration}`, naira(sv.price), naira(price));
       Object.assign(sv, { price, duration, buffer, online: f.online !== false, deposit: f.deposit === 'online' ? 'online' : 'none', description: str(f.description, 1000) });
       if (f.contraindications !== undefined) sv.contraindications = String(f.contraindications).split(',').map((x) => str(x, 40).toLowerCase()).filter(Boolean);
       return { serviceId: sv.id };
+    },
+  },
+  'service.online': {
+    cap: 'prices', check: (s, u) => (access(u.role, 'prices') === 'full' ? null : 'Only the owner changes what is bookable online.'),
+    run: (s, h, a) => {
+      const sv = byId(s.services, a.id);
+      if (!sv) return fail('Service not found.');
+      const before = sv.online;
+      sv.online = !!a.online;
+      h.audit('service.online', `${sv.name} ${sv.duration}`, before ? 'live' : 'hidden', sv.online ? 'live' : 'hidden');
+      return {};
     },
   },
   'price.propose': {
@@ -727,6 +783,7 @@ export const ACTIONS = {
       let p = a.id ? byId(s.products, a.id) : null;
       if (!p) { p = { id: uid('pr'), stock: 0 }; s.products.push(p); h.audit('product.create', name); }
       else if (p.price !== num(f.price)) h.audit('product.price', name, naira(p.price), naira(num(f.price)));
+      p.branchId = byId(s.branches || [], f.branchId) ? f.branchId : p.branchId || 'br_spa';
       Object.assign(p, { name, brand: str(f.brand, 60), type: f.type, category: str(f.category, 40), unit: ['pcs', 'ml', 'g'].includes(f.unit) ? f.unit : 'pcs', price: f.type === 'retail' ? num(f.price) : 0, cost: num(f.cost), reorder: num(f.reorder), supplierId: f.supplierId, expiresAt: isDate(f.expiresAt) ? f.expiresAt : null });
       return { productId: p.id };
     },
@@ -739,6 +796,34 @@ export const ACTIONS = {
       s.products.filter((p) => p.stock <= p.reorder && !open.has(p.id)).forEach((p) => { (bySupplier[p.supplierId] ||= []).push({ productId: p.id, qty: Math.max(p.reorder * 2 - p.stock, p.reorder), cost: p.cost, received: 0 }); });
       const made = Object.entries(bySupplier).map(([sup, items]) => draftPO(s, h, sup, items));
       return { count: made.length };
+    },
+  },
+  'po.create': {
+    cap: 'inventory', edit: true,
+    run: (s, h, a) => {
+      if (!byId(s.suppliers, a.supplierId)) return fail('Choose a supplier.');
+      const items = [];
+      for (const it of Array.isArray(a.items) ? a.items.slice(0, 60) : []) {
+        const p = byId(s.products, it.productId);
+        const qty = Math.round(Number(it.qty));
+        if (!p || !(qty > 0) || qty > 100000 || items.some((x) => x.productId === p.id)) continue;
+        const cost = Number(it.cost) > 0 ? Math.round(Number(it.cost)) : p.cost;
+        items.push({ productId: p.id, qty, cost, received: 0 });
+      }
+      if (!items.length) return fail('Add at least one product with a quantity.');
+      const po = draftPO(s, h, a.supplierId, items);
+      if (str(a.note)) po.note = str(a.note, 200);
+      return { id: po.id, number: po.number };
+    },
+  },
+  'po.discard': {
+    cap: 'inventory', edit: true,
+    run: (s, h, a) => {
+      const i = s.purchaseOrders.findIndex((p) => p.id === a.id);
+      if (i < 0 || s.purchaseOrders[i].status !== 'draft') return fail('Only drafts can be discarded.');
+      const [po] = s.purchaseOrders.splice(i, 1);
+      h.audit('po.discard', po.number, 'draft', 'discarded');
+      return {};
     },
   },
   'po.approve': {
@@ -770,6 +855,204 @@ export const ACTIONS = {
       if (!any) return fail('Enter at least one received quantity.');
       po.status = po.items.every((it) => it.received >= it.qty) ? 'received' : 'partial';
       h.audit('po.receive', po.number, '—', po.status);
+      return {};
+    },
+  },
+
+  /* ---- ESB Brand: Skincare Kitchen production ---- */
+  'batch.make': {
+    cap: 'production', edit: true,
+    run: (s, h, a) => {
+      const p = byId(s.products, a.productId);
+      if (!p || p.branchId !== 'br_kitchen') return fail('Choose a Skincare Kitchen product.');
+      const qty = Math.round(Number(a.qty));
+      if (!(qty > 0 && qty <= 5000)) return fail('Enter how many units were made (1–5,000).');
+      const expiresAt = isDate(a.expiresAt) ? a.expiresAt : null;
+      if (expiresAt && expiresAt <= h.now.today) return fail('The expiry date must be in the future.');
+      s.batches ||= [];
+      const n = Math.max(100, ...s.batches.map((b) => Number(String(b.number).slice(3)) || 0)) + 1;
+      const batch = { id: uid('bt'), number: `KB-${String(n).padStart(4, '0')}`, productId: p.id, qty, madeAt: h.now.today, expiresAt, by: h.user.id, note: str(a.note, 200), cost: qty * (p.cost || 0) };
+      s.batches.unshift(batch);
+      p.stock += qty;
+      if (expiresAt && (!p.expiresAt || p.stock === qty)) p.expiresAt = expiresAt;
+      s.stockMoves.unshift({ id: uid('sm'), ts: nowTs(), productId: p.id, qty, reason: 'production', ref: batch.number, by: h.user.id });
+      h.audit('batch.make', `${batch.number} · ${p.name}`, '—', `${qty} ${p.unit}`);
+      return { number: batch.number };
+    },
+  },
+  'product.formula': {
+    cap: 'production', edit: true,
+    run: (s, h, a) => {
+      const p = byId(s.products, a.id);
+      if (!p || p.branchId !== 'br_kitchen') return fail('Choose a Skincare Kitchen product.');
+      p.formula = str(a.formula, 400);
+      const size = Math.round(Number(a.batchSize));
+      if (size > 0 && size <= 5000) p.batchSize = size;
+      h.audit('product.formula', p.name);
+      return {};
+    },
+  },
+
+  /* ---- ESB Brand: Skin Institute ---- */
+  'course.save': {
+    cap: 'institute', edit: true,
+    run: (s, h, a) => {
+      const f = a.fields || {};
+      const name = str(f.name, 80);
+      const weeks = Math.round(Number(f.weeks));
+      const fee = Math.round(Number(f.fee));
+      if (!name || !(weeks >= 1 && weeks <= 104) || !(fee >= 0)) return fail('Enter a name, a length of 1–104 weeks and a fee.');
+      s.courses ||= [];
+      let c = a.id ? byId(s.courses, a.id) : null;
+      if (!c) { c = { id: uid('co') }; s.courses.push(c); h.audit('course.create', name, '—', naira(fee)); } else if (c.fee !== fee) h.audit('course.fee', name, naira(c.fee), naira(fee));
+      Object.assign(c, { name, weeks, fee, level: str(f.level, 30) || 'Beginner', sessionsPerWeek: Math.max(1, Math.min(7, Math.round(Number(f.sessionsPerWeek) || 1))), desc: str(f.desc, 500), topics: String(f.topics ?? '').split(',').map((t) => str(t, 60)).filter(Boolean) });
+      return { id: c.id };
+    },
+  },
+  'student.save': {
+    cap: 'institute',
+    run: (s, h, a) => {
+      const f = a.fields || {};
+      const name = str(f.name, 80);
+      const course = byId(s.courses || [], f.courseId);
+      if (!name || !course) return fail('Enter the student’s name and choose a course.');
+      if (!str(f.phone) && !str(f.email)) return fail('Add a phone number or an email so we can reach them.');
+      const status = ['enquiry', 'active', 'paused', 'graduated', 'withdrawn'].includes(f.status) ? f.status : 'enquiry';
+      s.students ||= [];
+      let st = a.id ? byId(s.students, a.id) : null;
+      if (!st) { st = { id: uid('stu'), payments: [], attendance: [], createdAt: h.now.today, fee: course.fee }; s.students.unshift(st); h.audit('student.create', name, '—', course.name); }
+      if (st.courseId && st.courseId !== f.courseId && !st.payments.length) st.fee = course.fee;
+      Object.assign(st, { name, phone: str(f.phone, 30), email: str(f.email, 80).toLowerCase(), courseId: course.id, status, notes: str(f.notes, 500) });
+      if (status === 'active' && !st.startedAt) st.startedAt = isDate(f.startedAt) ? f.startedAt : h.now.today;
+      return { id: st.id };
+    },
+  },
+  'student.status': {
+    cap: 'institute',
+    run: (s, h, a) => {
+      const st = byId(s.students || [], a.id);
+      const to = a.status;
+      if (!st || !['enquiry', 'active', 'paused', 'graduated', 'withdrawn'].includes(to)) return fail('Student not found.');
+      if (to === 'graduated' && st.fee - sum0(st.payments) > 0 && !isManager(h.user)) return fail('Fees are still owed. A manager can graduate a student with a balance.');
+      const before = st.status;
+      st.status = to;
+      if (to === 'active' && !st.startedAt) st.startedAt = h.now.today;
+      if (to === 'graduated') { st.graduatedAt = h.now.today; st.certificate = `ESB-SI-${h.now.today.slice(0, 4)}-${String((s.students || []).filter((x) => x.certificate).length + 1).padStart(3, '0')}`; }
+      h.audit('student.status', st.name, before, to);
+      return { certificate: st.certificate };
+    },
+  },
+  'student.pay': {
+    cap: 'institute',
+    run: (s, h, a) => {
+      const st = byId(s.students || [], a.id);
+      if (!st) return fail('Student not found.');
+      const amount = Math.round(Number(a.amount));
+      const owed = st.fee - sum0(st.payments);
+      if (!(amount > 0) || amount > owed) return fail(owed > 0 ? `Enter an amount between ₦1 and ${naira(owed)}.` : 'Fees are fully paid.');
+      const method = ['cash', 'card', 'transfer'].includes(a.method) ? a.method : 'transfer';
+      st.payments.push({ id: uid('fp'), date: h.now.today, amount, method, by: h.user.id, ref: str(a.ref, 40) });
+      h.audit('student.payment', st.name, naira(owed), `${naira(amount)} by ${method}`);
+      return { owed: owed - amount };
+    },
+  },
+  'student.attend': {
+    cap: 'institute',
+    run: (s, h, a) => {
+      const st = byId(s.students || [], a.id);
+      if (!st || st.status !== 'active') return fail('Only active students have classes.');
+      const date = isDate(a.date) ? a.date : h.now.today;
+      if (date > h.now.today) return fail('You can’t mark attendance for a future class.');
+      const i = st.attendance.findIndex((x) => x.date === date);
+      if (a.present == null) { if (i >= 0) st.attendance.splice(i, 1); } else if (i >= 0) st.attendance[i].present = !!a.present; else st.attendance.push({ date, present: !!a.present });
+      st.attendance.sort((x, y) => (x.date < y.date ? -1 : 1));
+      return {};
+    },
+  },
+
+  /* ---- ESB Brand: Dental Clinic launch ---- */
+  'dental.task': {
+    cap: 'dental', edit: true,
+    run: (s, h, a) => {
+      const b = byId(s.branches || [], 'br_dental');
+      if (!b) return fail('Dental Clinic not found.');
+      b.launch ||= [];
+      if (a.remove) { b.launch = b.launch.filter((t) => t.id !== a.id); return {}; }
+      if (a.label !== undefined && !a.id) {
+        const label = str(a.label, 100);
+        if (!label) return fail('Describe the task.');
+        b.launch.push({ id: uid('lt'), label, done: false, doneAt: null });
+        return {};
+      }
+      const t = b.launch.find((x) => x.id === a.id);
+      if (!t) return fail('Task not found.');
+      t.done = !!a.done; t.doneAt = t.done ? h.now.today : null; t.by = t.done ? h.user.id : null;
+      h.audit('dental.task', t.label, t.done ? 'to do' : 'done', t.done ? 'done' : 'to do');
+      return {};
+    },
+  },
+  'dental.plan': {
+    cap: 'dental', edit: true,
+    run: (s, h, a) => {
+      const b = byId(s.branches || [], 'br_dental');
+      if (!b || b.status !== 'setup') return fail('Treatments can be planned only before the clinic opens. Edit them in Services & pricing.');
+      const list = (Array.isArray(a.planned) ? a.planned : []).slice(0, 40).map((x) => ({ id: str(x.id, 30) || uid('pl'), name: str(x.name, 80), duration: Math.round(Number(x.duration)), price: Math.round(Number(x.price)) }));
+      if (list.some((x) => !x.name || !(x.duration >= 15 && x.duration <= 240) || !(x.price > 0))) return fail('Each treatment needs a name, 15–240 minutes and a price.');
+      b.planned = list;
+      h.audit('dental.plan', 'Dental treatments', '—', `${list.length} planned`);
+      return {};
+    },
+  },
+  'recruit.save': {
+    cap: 'dental', edit: true,
+    run: (s, h, a) => {
+      const f = a.fields || {};
+      const name = str(f.name, 80);
+      if (!name) return fail('Enter the candidate’s name.');
+      s.recruits ||= [];
+      let r = a.id ? byId(s.recruits, a.id) : null;
+      if (!r) { r = { id: uid('rc'), stage: 'applied', createdAt: h.now.today, history: [{ stage: 'applied', date: h.now.today }] }; s.recruits.unshift(r); h.audit('recruit.create', name, '—', str(f.role, 40)); }
+      Object.assign(r, { name, role: str(f.role, 40) || 'Dentist', phone: str(f.phone, 30), email: str(f.email, 80).toLowerCase(), licence: str(f.licence, 40), interviewAt: isDate(f.interviewAt) ? f.interviewAt : null, note: str(f.note, 400) });
+      return { id: r.id };
+    },
+  },
+  'recruit.stage': {
+    cap: 'dental', edit: true,
+    run: (s, h, a) => {
+      const r = byId(s.recruits || [], a.id);
+      if (!r || !['applied', 'interview', 'offer', 'hired', 'declined'].includes(a.stage)) return fail('Candidate not found.');
+      const before = r.stage;
+      r.stage = a.stage;
+      (r.history ||= []).push({ stage: a.stage, date: h.now.today });
+      if (a.stage === 'hired') {
+        const b = byId(s.branches || [], 'br_dental');
+        const t = b?.launch?.find((x) => /dentist/i.test(x.label) && /hire/i.test(x.label) && (r.role || '').toLowerCase().includes('dentist'));
+        if (t && !t.done) { t.done = true; t.doneAt = h.now.today; }
+        const t2 = b?.launch?.find((x) => /assistant/i.test(x.label) && /hire/i.test(x.label) && /assistant|nurse/i.test(r.role || ''));
+        if (t2 && !t2.done) { t2.done = true; t2.doneAt = h.now.today; }
+      }
+      h.audit('recruit.stage', r.name, before, a.stage);
+      return {};
+    },
+  },
+  'branch.open': {
+    cap: 'settings', edit: true,
+    run: (s, h, a) => {
+      const b = byId(s.branches || [], a.id);
+      if (!b || b.status !== 'setup') return fail('This branch is already open.');
+      if (b.id === 'br_dental') {
+        if (!(s.recruits || []).some((r) => r.stage === 'hired' && /dentist/i.test(r.role || ''))) return fail('Hire a dentist before opening the clinic.');
+        if (!b.planned?.length) return fail('Plan at least one treatment first.');
+        if (!s.rooms.some((r) => r.type === 'dental')) s.rooms.push({ id: 'rm_dental', name: 'Pearl', type: 'dental', label: 'Dental Surgery', status: 'available' });
+        for (const p of b.planned) {
+          const id = `sv_dental_${p.id}`;
+          if (s.services.some((x) => x.id === id)) continue;
+          s.services.push({ id, branchId: b.id, name: p.name, category: 'Dental', duration: p.duration, price: p.price, buffer: 15, skill: 'dental', roomTypes: ['dental'], online: false, deposit: 'none', contraindications: [], description: '', recipe: [] });
+        }
+      }
+      b.status = 'open';
+      b.openedAt = h.now.today;
+      h.audit('branch.open', b.name, 'setting up', 'open');
       return {};
     },
   },

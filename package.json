@@ -3,27 +3,22 @@
   "private": true,
   "version": "1.0.0",
   "type": "module",
-  "description": "Rejuvenating Spa — Spa Operations Platform (System 1) internal dashboard",
+  "description": "Rejuvenating Spa — Spa Operations Platform (System 1): Next.js web app on a Node.js + Express API",
   "scripts": {
     "dev": "node scripts/dev.mjs",
-    "server": "node server/index.js",
-    "build": "vite build",
-    "start": "vite build && SERVE_DIST=1 PORT=${PORT:-8080} node server/index.js",
+    "build": "next build",
+    "start": "NODE_ENV=production PORT=${PORT:-8080} node server/index.js",
+    "build-and-start": "next build && npm start",
+    "api": "NEXT=0 node server/index.js",
     "reset-db": "node -e \"require('fs').rmSync('data',{recursive:true,force:true});console.log('Database removed; it will be re-created with sample data on next start.')\""
   },
   "dependencies": {
-    "@fontsource-variable/fraunces": "^5.3.1",
-    "@fontsource-variable/inter": "^5.3.1",
     "@fontsource-variable/montserrat": "^5.3.1",
     "express": "^5.3.0",
     "lucide-react": "^1.88.0",
+    "next": "^16.5.1",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1",
-    "react-router-dom": "^7.18.7"
-  },
-  "devDependencies": {
-    "@vitejs/plugin-react": "^6.3.1",
-    "vite": "^8.4.1"
+    "react-dom": "^19.3.1"
   },
   "engines": {
     "node": ">=22.5"

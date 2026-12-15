@@ -1,0 +1,8 @@
+{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "jsx": "preserve"
+  },
+  "include": ["app", "src", "server", "scripts"],
+  "exclude": ["node_modules", ".next"]
+}

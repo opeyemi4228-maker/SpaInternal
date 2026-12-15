@@ -4,8 +4,10 @@ The internal system staff use every day: calendar, front desk and POS, clients, 
 
 It is a working client–server application:
 
-- **Server** (`server/`): Node + Express with a SQLite database (`data/spa.db`). It holds the data, checks every permission and manager PIN, and runs background jobs.
-- **Browser app** (`src/`): React. Each person signs in with their own account. Changes made on one screen appear on every other open screen within a second.
+- **Server** (`server/`): Node.js + Express with a SQLite database (`data/spa.db`). It holds the data, checks every permission and manager PIN, runs background jobs, and serves the web app.
+- **Web app** (`app/` + `src/`): Next.js (App Router) with React. `app/` holds one route per screen; the screens themselves live in `src/views/`, with shared components in `src/components/`. Each person signs in with their own account. Changes made on one screen appear on every other open screen within a second.
+
+One Node process serves both: Express answers `/api/*`, and Next.js renders every other address.
 
 ## Run it
 
@@ -13,15 +15,18 @@ Requires Node 22.5 or newer (it uses Node's built-in SQLite).
 
 ```bash
 npm install
-npm run dev        # app on http://localhost:5180, API on :8787 (restarts on change)
+npm run dev        # app and API on http://localhost:3000 (hot reload; restarts on server changes)
 ```
 
 The first start creates the database with sample data (65 days of history and 10 days ahead).
 
 | Command | What it does |
 |---|---|
-| `npm run dev` | Development: API plus the Vite dev server with hot reload |
-| `npm start` | Production: builds the app and serves it and the API from one port (`PORT`, default 8080) |
+| `npm run dev` | Development: API plus Next.js with hot reload on one port (`PORT`, default 3000) |
+| `npm run build` | Builds the Next.js app for production (into `.next/`) |
+| `npm start` | Production: serves the built app and the API from one port (`PORT`, default 8080) |
+| `npm run build-and-start` | Both of the above |
+| `npm run api` | The API alone, without the web app |
 | `npm run reset-db` | Deletes the database; the next start creates fresh sample data |
 
 ### Demo accounts
@@ -43,6 +48,7 @@ In demo mode (the default) every account uses the password **`spa-demo-2026`**, 
 Start once with your own owner account and no demo logins:
 
 ```bash
+npm run build
 DEMO=0 OWNER_EMAIL=you@yourspa.ng OWNER_PASSWORD='a-long-password' npm start
 ```
 
@@ -50,7 +56,9 @@ Then, in **Settings → Users & roles**, add each staff member with a password, 
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PORT` | 8787 (`npm start`: 8080) | HTTP port |
+| `PORT` | 3000 (`npm start`: 8080) | HTTP port |
+| `NODE_ENV` | — | `production` serves the built app (`npm start` sets it) |
+| `NEXT` | on | `0` runs the API alone |
 | `DB_FILE` | `data/spa.db` | Database file |
 | `DEMO` | `1` | `0` turns off sample logins and the reset button |
 | `OWNER_EMAIL`, `OWNER_PASSWORD` | — | Owner account on the first start when `DEMO=0` |

@@ -1,8 +1,9 @@
+'use client';
 import { useEffect, useMemo, useState } from 'react';
-import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
+import { NavLink, useLocation, useNavigate } from '../lib/router';
 import {
   LayoutDashboard, CalendarDays, ConciergeBell, MessageCircle, Users, Package, ShoppingBag, UserCog, DoorOpen,
-  Sparkles, Gift, Megaphone, BarChart3, Settings, Search, Moon, Sun, Bell, Menu, ChevronDown, Clock, KeyRound, LogOut,
+  Sparkles, Gift, Megaphone, Building2, Syringe, FlaskConical, Smile, GraduationCap, BarChart3, Settings, Search, Moon, Sun, Bell, Menu, ChevronDown, ChevronRight, Clock, KeyRound, LogOut,
 } from 'lucide-react';
 import { useStore, useLookups } from '../store/store';
 import { can } from '../lib/permissions';
@@ -12,7 +13,14 @@ import { fmtTime, fmtDateLong } from '../lib/format';
 import { useAlerts } from '../lib/selectors';
 
 export const NAV = [
-  { group: 'Today', items: [
+  { group: 'ESB Brand', items: [
+    { to: '/brand', label: 'Brand Overview', icon: Building2, cap: 'brand' },
+    { to: '/derma', label: 'Derma Aesthetics', icon: Syringe, cap: 'derma' },
+    { to: '/kitchen', label: 'Skincare Kitchen', icon: FlaskConical, cap: 'production' },
+    { to: '/dental', label: 'Dental Clinic', icon: Smile, cap: 'dental', soon: true },
+    { to: '/institute', label: 'Skin Institute', icon: GraduationCap, cap: 'institute' },
+  ] },
+  { group: 'Rejuvenating Spa', items: [
     { to: '/', label: 'Dashboard', icon: LayoutDashboard, cap: null, end: true },
     { to: '/calendar', label: 'Calendar', icon: CalendarDays, cap: 'calendar' },
     { to: '/front-desk', label: 'Front Desk', icon: ConciergeBell, cap: 'payments' },
@@ -36,8 +44,8 @@ export const NAV = [
   ] },
 ];
 
-export default function Layout() {
-  const { role, user, theme, toggleTheme, now, conn } = useStore();
+export default function Layout({ children }) {
+  const { role, user, theme, toggleTheme, now, conn, state } = useStore();
   const [open, setOpen] = useState(false);
   const [palette, setPalette] = useState(false);
   const loc = useLocation();
@@ -58,8 +66,8 @@ export default function Layout() {
         <div className="brand">
           <img src="/favicon.svg" className="brand-mark" alt="" />
           <div>
-            <div className="brand-name">Rejuvenating Spa</div>
-            <div className="brand-sub">Operations · Lekki</div>
+            <div className="brand-name">ESB Brand</div>
+            <div className="brand-sub">Internal · 5 branches</div>
           </div>
         </div>
         {NAV.map((g) => {
@@ -71,7 +79,9 @@ export default function Layout() {
               {items.map((i) => (
                 <NavLink key={i.to} to={i.to} end={i.end} className={({ isActive }) => `nav-link ${isActive ? 'active' : ''}`}>
                   <i.icon size={18} strokeWidth={1.8} />{i.label}
+                  {i.soon && state.branches?.find((b) => b.path === i.to)?.status === 'setup' && <span className="nav-count soft" title="Opening soon">Soon</span>}
                   {i.badge && counts[i.badge] > 0 && (i.badge !== 'staff' || can(role, 'approve')) && <span className={`nav-count ${i.badge === 'staff' || i.badge === 'orders' ? 'soft' : ''}`}>{counts[i.badge]}</span>}
+                  <ChevronRight size={15} className="nav-arrow" aria-hidden />
                 </NavLink>
               ))}
             </nav>
@@ -103,7 +113,7 @@ export default function Layout() {
           </div>
         </header>
         {conn !== 'live' && <div className="conn-banner" role="status">Connection lost — reconnecting. Changes you make will fail until the connection is back.</div>}
-        <main className="content"><Outlet /></main>
+        <main className="content">{children}</main>
       </div>
       {palette && <CommandPalette onClose={() => setPalette(false)} />}
       <Toasts />

@@ -1,6 +1,6 @@
 import { nowTs } from '../lib/clock';
 import { useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from '../lib/router';
 import {
   AlertTriangle, CalendarClock, Check, ClipboardCheck, CreditCard, Crown, Gift, HeartPulse, MessageCircle, Play, Search, Send, UserPlus, X,
 } from 'lucide-react';

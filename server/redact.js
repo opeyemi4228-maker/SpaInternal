@@ -23,6 +23,10 @@ function hiddenCollection(coll, role) {
     case 'stockMoves': return !can(role, 'inventory');
     case 'sales': return role === 'attendant';
     case 'sessions': return true;
+    case 'accessRequests': return !can(role, 'settings');
+    case 'students': return !can(role, 'institute');
+    case 'batches': return !(can(role, 'production') || can(role, 'inventory'));
+    case 'recruits': return !can(role, 'dental');
     default: return false;
   }
 }
@@ -72,6 +76,11 @@ export function viewEntity(coll, e, ctx) {
     case 'messageLog': {
       if (access(role, 'clients') === 'own') return ctx.ownClients?.has(e.clientId) ? e : null;
       return e;
+    }
+    case 'accessRequests': {
+      const out = { ...e };
+      delete out.passwordHash; // the requested password stays on the server
+      return out;
     }
     case 'leaveRequests':
     case 'swaps': {
