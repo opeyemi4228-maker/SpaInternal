@@ -26,7 +26,7 @@ async function api(path, body) {
 }
 
 export function StoreProvider({ children }) {
-  const [phase, setPhase] = useState('loading'); // loading | login | ready
+  const [phase, setPhase] = useState('loading'); // loading | login | ready | error
   const [state, setState] = useState(null);
   const [user, setUser] = useState(null);
   const [conn, setConn] = useState('live'); // live | offline
@@ -43,7 +43,9 @@ export function StoreProvider({ children }) {
   const pending = useRef(new Map()); // rev -> ops, waiting for earlier revisions
   const waiters = useRef([]); // { rev, resolve }
   const gapTimer = useRef();
-  const esRef = useRef(null);
+  const esRef = useRef(null); // poll timer
+  const stopRef = useRef(null);
+  const userRef = useRef(null);
   const inflight = useRef(new Map());
 
   useEffect(() => {
@@ -67,8 +69,7 @@ export function StoreProvider({ children }) {
   }, []);
 
   const signedOut = useCallback((message = '') => {
-    esRef.current?.close();
-    esRef.current = null;
+    stopRef.current?.();
     stateRef.current = null;
     setState(null);
     setUser(null);
@@ -110,6 +111,8 @@ export function StoreProvider({ children }) {
     if (pending.current.size) gapTimer.current = setTimeout(loadState, 1500);
   }, [loadState, settle]);
 
+  useEffect(() => { userRef.current = user; }, [user]);
+
   // Keep the signed-in user's own record (name, role) in step with live changes.
   useEffect(() => {
     if (!state || !user) return;
@@ -117,42 +120,46 @@ export function StoreProvider({ children }) {
     if (me && me !== user && (me.name !== user.name || me.role !== user.role || me.email !== user.email)) setUser(me);
   }, [state, user]);
 
-  /** Live updates. */
+  /**
+   * Live updates: ask the server what changed since our revision every few seconds while the
+   * page is visible (serverless hosts such as Vercel can't keep a stream open).
+   */
   const connect = useCallback(() => {
-    // Open the stream after the page has loaded, so it never holds the browser's loading state.
-    if (document.readyState !== 'complete') { window.addEventListener('load', () => connect(), { once: true }); return; }
-    esRef.current?.close();
-    const es = new EventSource('/api/stream');
-    esRef.current = es;
-    es.addEventListener('hello', (e) => {
-      setConn('live');
-      if (JSON.parse(e.data).rev !== revRef.current) loadState(); // missed changes while offline
-    });
-    es.addEventListener('patch', (e) => { const d = JSON.parse(e.data); received(d.rev, d.ops); });
-    es.addEventListener('reset', () => loadState());
-    es.addEventListener('revoked', () => { es.close(); signedOut('You were signed out (password changed or account disabled).'); });
-    es.onerror = async () => {
-      setConn('offline');
-      const { status } = await api('me');
-      if (status === 401) { es.close(); signedOut('Your session ended. Please sign in again.'); }
+    stopRef.current?.(); // only one polling loop at a time
+    let alive = true;
+    const tick = async () => {
+      if (!alive || !stateRef.current) return;
+      if (document.visibilityState === 'visible') {
+        const role = userRef.current?.role ?? '';
+        const { status, data } = await api(`changes?since=${revRef.current}&role=${encodeURIComponent(role)}`);
+        if (!alive) return;
+        if (status === 401) { alive = false; signedOut('Your session ended. Please sign in again.'); return; }
+        if (status !== 200) setConn('offline');
+        else {
+          setConn('live');
+          if (data.reset) await loadState();
+          else for (const c of data.changes) received(c.rev, c.ops);
+        }
+      }
+      if (alive) esRef.current = setTimeout(tick, document.visibilityState === 'visible' ? 3000 : 15000);
     };
+    esRef.current = setTimeout(tick, 3000);
+    stopRef.current = () => { alive = false; clearTimeout(esRef.current); };
   }, [loadState, received, signedOut]);
 
   // Boot: are we signed in?
   useEffect(() => {
     (async () => {
-      const { status } = await api('me');
+      const { status, data } = await api('me');
       if (status === 401) return setPhase('login');
+      if (status !== 200) { setNotice(data.error || 'Can’t reach the server.'); return setPhase('error'); }
       await loadState();
       connect();
     })();
-    // Close the stream when the page is hidden (navigation, back/forward cache) so connections
-    // never pile up; reconnect and catch up if the page is restored.
-    const hide = () => { esRef.current?.close(); esRef.current = null; };
-    const show = (e) => { if (e.persisted && stateRef.current) { loadState(); connect(); } };
-    window.addEventListener('pagehide', hide);
-    window.addEventListener('pageshow', show);
-    return () => { hide(); window.removeEventListener('pagehide', hide); window.removeEventListener('pageshow', show); };
+    // Check for missed changes as soon as the tab comes back into view.
+    const visible = () => { if (document.visibilityState === 'visible' && stateRef.current) connect(); };
+    document.addEventListener('visibilitychange', visible);
+    return () => { stopRef.current?.(); document.removeEventListener('visibilitychange', visible); };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const login = useCallback(async (email, password, remember = false) => {

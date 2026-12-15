@@ -1,33 +1,33 @@
-# Rejuvenating Spa — Operations Platform (System 1)
+# ESB Brand — Internal Operations Platform
 
-The internal system staff use every day: calendar, front desk and POS, clients, WhatsApp inbox, rosters, rooms, inventory, memberships, marketing, reports and settings. It implements System 1 of the *Rejuvenating Spa — Digital Systems Specification*.
+The internal system for **ESB Brand** and its five branches: Derma Aesthetics & Pharmaceuticals, Skincare Kitchen, Rejuvenating Spa & Aesthetics, Dental Clinic and Skin Institute. Staff use it every day for the calendar, front desk and POS, clients, WhatsApp inbox, rosters, rooms, inventory, memberships, marketing, reports and settings, plus a page for each branch.
 
-It is a working client–server application:
+It is one **Next.js** application (Node.js):
 
-- **Server** (`server/`): Node.js + Express with a SQLite database (`data/spa.db`). It holds the data, checks every permission and manager PIN, runs background jobs, and serves the web app.
-- **Web app** (`app/` + `src/`): Next.js (App Router) with React. `app/` holds one route per screen; the screens themselves live in `src/views/`, with shared components in `src/components/`. Each person signs in with their own account. Changes made on one screen appear on every other open screen within a second.
+- **Web app** (`app/` + `src/`): one route per screen in `app/`; the screens live in `src/views/`, shared components in `src/components/`. Each person signs in with their own account.
+- **API** (`app/api/[...path]/route.js` → `server/`): sign-in, data, permissions, manager PINs and background jobs. It runs as a Next.js route, so it works on **Vercel** as well as on any Node server.
+- **Database**: **Postgres** when `DATABASE_URL` is set (Vercel: Neon, Supabase…); otherwise a local SQLite file (`data/spa.db`), so a laptop needs no setup.
 
-One Node process serves both: Express answers `/api/*`, and Next.js renders every other address.
+Open screens check for changes every 3 seconds, so what one person saves appears on everyone else's screen almost at once.
 
 ## Run it
 
-Requires Node 22.5 or newer (it uses Node's built-in SQLite).
+Requires Node 22.13 or newer (locally it uses Node's built-in SQLite).
 
 ```bash
 npm install
-npm run dev        # app and API on http://localhost:3000 (hot reload; restarts on server changes)
+npm run dev        # http://localhost:3000
 ```
 
 The first start creates the database with sample data (65 days of history and 10 days ahead).
 
 | Command | What it does |
 |---|---|
-| `npm run dev` | Development: API plus Next.js with hot reload on one port (`PORT`, default 3000) |
-| `npm run build` | Builds the Next.js app for production (into `.next/`) |
-| `npm start` | Production: serves the built app and the API from one port (`PORT`, default 8080) |
+| `npm run dev` | Development with hot reload (`PORT`, default 3000) |
+| `npm run build` | Builds for production (into `.next/`) |
+| `npm start` | Serves the production build (`PORT`, default 3000) |
 | `npm run build-and-start` | Both of the above |
-| `npm run api` | The API alone, without the web app |
-| `npm run reset-db` | Deletes the database; the next start creates fresh sample data |
+| `npm run reset-db` | Deletes the local SQLite database; the next start creates fresh sample data |
 
 ### Demo accounts
 
@@ -43,6 +43,16 @@ In demo mode (the default) every account uses the password **`spa-demo-2026`**, 
 | Inventory Officer | emeka@ |
 | Accountant | bisi@ |
 
+### Deploy on Vercel
+
+Vercel can't keep files between requests, so the app needs a hosted Postgres database there:
+
+1. Import the GitHub repository in Vercel (framework: Next.js; no other settings needed).
+2. In the project, open **Storage → Create Database → Neon (Postgres)** and connect it to the project. This adds `DATABASE_URL` to the environment. Any Postgres works: set `DATABASE_URL` yourself for Supabase or another provider.
+3. Redeploy. The first request creates the tables and the sample data (about 2 seconds).
+
+Without a database the app shows “No database is connected” instead of the sign-in page. For real use, also set `DEMO=0`, `OWNER_EMAIL` and `OWNER_PASSWORD` **before the first request** (see below): in demo mode the sign-in page lists every account and its password.
+
 ### Going live
 
 Start once with your own owner account and no demo logins:
@@ -52,14 +62,15 @@ npm run build
 DEMO=0 OWNER_EMAIL=you@yourspa.ng OWNER_PASSWORD='a-long-password' npm start
 ```
 
-Then, in **Settings → Users & roles**, add each staff member with a password, and give managers a 4-digit approval PIN. With `DEMO=0` every account except the owner gets a random password until you set one, and the sign-in page shows no demo hints. Serve it over HTTPS behind a reverse proxy (Caddy or nginx); the session cookie is marked `Secure` when the request is HTTPS. Back up `data/spa.db` every day.
+(On Vercel, add the same three as Environment Variables.)
+
+Then, in **Settings → Users & roles**, add each staff member with a password, and give managers a 4-digit approval PIN. With `DEMO=0` every account except the owner gets a random password until you set one, and the sign-in page shows no demo hints. Serve it over HTTPS (Vercel does this for you); the session cookie is marked `Secure` when the request is HTTPS. Back up the database every day (Neon keeps point-in-time history; locally, copy `data/spa.db`).
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PORT` | 3000 (`npm start`: 8080) | HTTP port |
-| `NODE_ENV` | — | `production` serves the built app (`npm start` sets it) |
-| `NEXT` | on | `0` runs the API alone |
-| `DB_FILE` | `data/spa.db` | Database file |
+| `DATABASE_URL` (or `POSTGRES_URL`) | — | Postgres connection string. Required on Vercel |
+| `DB_FILE` | `data/spa.db` | Local SQLite file, used when there is no `DATABASE_URL` |
+| `PORT` | 3000 | HTTP port (local) |
 | `DEMO` | `1` | `0` turns off sample logins and the reset button |
 | `OWNER_EMAIL`, `OWNER_PASSWORD` | — | Owner account on the first start when `DEMO=0` |
 | `DEMO_ROLLOVER` | off | `1` rebuilds sample data each new day (demo kiosks only) |
@@ -70,8 +81,8 @@ Then, in **Settings → Users & roles**, add each staff member with a password, 
 
 1. checks the signed-in user's role against the permission matrix (`src/lib/permissions.js`);
 2. asks for a manager PIN when a rule requires one: discounts above the front-desk limit, refunds above ₦10,000, cash-up sign-off. The PIN is checked on the server, never in the browser, and the approver is recorded in the audit log;
-3. runs the action against the current data in one uninterrupted step. Two front-desk screens can never book the same therapist, room or time;
-4. saves only the records that changed to SQLite in a single transaction, writes the audit log, and pushes the change to every open screen (Server-Sent Events).
+3. locks the database, catches up with anything other servers saved, and runs the action against the latest data in one uninterrupted step. Two front-desk screens can never book the same therapist, room or time, even when Vercel sends them to different servers;
+4. saves only the records that changed in a single transaction, writes the audit log, and records the change so every open screen picks it up within 3 seconds.
 
 **Prices come from the server.** At checkout the browser shows a preview, but the server re-prices the bill from the catalog, promo codes and stock before it saves. A changed price in the browser has no effect.
 
@@ -86,7 +97,7 @@ Then, in **Settings → Users & roles**, add each staff member with a password, 
 - Disabling a user, or setting them a new password, signs them out on every device at once.
 - Anyone can change their own password from the name menu.
 
-**Background jobs** (every 20 s):
+**Background jobs** (checked on requests, at most every 20 s):
 - Release unpaid online holds after the hold time (default 10 minutes); the slot reopens and the waitlist is notified.
 - Optionally mark no-shows after the grace period (Settings → Business rules).
 
@@ -109,10 +120,12 @@ Then, in **Settings → Users & roles**, add each staff member with a password, 
 ## Code map
 
 ```
+app/api/[...path]/route.js  the API's Next.js entry point
 server/
-  index.js        HTTP API, live updates, background jobs, first-run setup
-  engine.js       in-memory state + SQLite persistence + change patches
-  auth.js         password/PIN hashing, sessions, attempt limits
+  api.js          every API route, background jobs, first-run setup
+  engine.js       in-memory state, saving with a database lock, catching up between servers
+  db.js           Postgres (Vercel) and SQLite (local) storage
+  auth.js         password/PIN hashing, sessions, attempt limits (stored in the database)
   redact.js       what each role is allowed to receive
 src/
   store/actions.js   every data change, with its permission and approval rules (runs on the server)
@@ -122,7 +135,8 @@ src/
   lib/permissions.js  role × capability matrix (Section 4.2)
   lib/selectors.js    KPIs, revenue series, alerts
   data/seed.js        sample data for demo mode
-  pages/, components/ screens
+  data/esb.js         ESB Brand: the five branches and their records (also upgrades older databases)
+  views/, components/ screens
 ```
 
 ## Not yet connected

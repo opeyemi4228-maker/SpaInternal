@@ -16,9 +16,21 @@ export default function Providers({ children }) {
   );
 }
 
+/** Shown when the server answers but can't work (e.g. no database connected on Vercel). */
+function Unavailable({ message }) {
+  return (
+    <div className="boot" role="alert" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 14, textAlign: 'center', padding: 24 }}>
+      <b style={{ fontSize: 18, color: 'var(--ink)' }}>ESB Brand can’t start right now</b>
+      <span style={{ maxWidth: 460, lineHeight: 1.6 }}>{message}</span>
+      <button className="btn primary" onClick={() => window.location.reload()}>Try again</button>
+    </div>
+  );
+}
+
 function Gate({ children }) {
-  const { phase } = useStore();
+  const { phase, notice } = useStore();
   if (phase === 'loading') return <Boot />;
+  if (phase === 'error') return <Unavailable message={notice} />;
   if (phase === 'login') return <Login />;
   return (
     <>

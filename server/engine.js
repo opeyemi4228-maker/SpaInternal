@@ -1,34 +1,18 @@
 /**
- * The data engine: holds the live state in memory, persists every change to SQLite,
- * and produces patches (what changed) for live updates.
+ * The data engine: keeps the whole state in memory, saves every change to the database,
+ * and records what changed (ops) for live updates.
  *
- * Storage: one row per entity (collection + id), plus one row per top-level setting object.
- * Every action runs synchronously against a copy of the state, so two requests can never
- * interleave: the second one always sees the first one's result (no double bookings).
+ * Built to run on serverless (Vercel) as well as on one machine:
+ *  - Any number of server instances can run at once. Each keeps a copy of the state in memory
+ *    and catches up from the `changes` table when another instance has written.
+ *  - Writes are serialised by a row lock on `head` (Postgres) or an exclusive transaction
+ *    (SQLite): an action always runs against the latest state, so two requests can never
+ *    interleave (no double bookings), even on different instances.
+ *
+ * Storage: one row per entity (collection + id) ordered by seq, plus one row per top-level
+ * setting object; `head` holds the revision and the next free seq numbers at both ends.
  */
-import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
-
-export function openDb(file) {
-  mkdirSync(dirname(file), { recursive: true });
-  const db = new DatabaseSync(file);
-  db.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA synchronous = NORMAL;
-    CREATE TABLE IF NOT EXISTS entities (coll TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (coll, id));
-    CREATE INDEX IF NOT EXISTS entities_order ON entities (coll, seq);
-    CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, data TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, staff_id TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL, last_seen INTEGER NOT NULL, ip TEXT, agent TEXT);
-    CREATE INDEX IF NOT EXISTS sessions_staff ON sessions (staff_id);
-  `);
-  return db;
-}
-
-function tx(db, fn) {
-  db.exec('BEGIN IMMEDIATE');
-  try { fn(); db.exec('COMMIT'); } catch (e) { db.exec('ROLLBACK'); throw e; }
-}
+import { applyOps } from '../src/store/patch.js';
 
 export class Engine {
   constructor(db) {
@@ -36,76 +20,82 @@ export class Engine {
     this.state = null;
     this.rev = 0;
     this.cache = new Map(); // coll -> Map(id -> json)   |  '$meta' -> Map(key -> json)
-    this.lo = 0; // next seq for items added at the start of a collection
-    this.hi = 0; // next seq for items added at the end
-    this.listeners = new Set();
-    this.q = {
-      upsert: db.prepare('INSERT INTO entities (coll, id, seq, data) VALUES (?, ?, ?, ?) ON CONFLICT (coll, id) DO UPDATE SET data = excluded.data'),
-      del: db.prepare('DELETE FROM entities WHERE coll = ? AND id = ?'),
-      meta: db.prepare('INSERT INTO meta (key, data) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET data = excluded.data'),
-    };
+    this.queue = Promise.resolve(); // serialises this instance's writes
   }
 
-  /** Load from disk. Returns false when the database is empty. */
-  load() {
-    const metaRows = this.db.prepare('SELECT key, data FROM meta').all();
-    if (!metaRows.length) return false;
+  /* ---------------- Loading and catching up ---------------- */
+
+  load({ head, meta, rows }) {
     const state = {};
     const metaCache = new Map();
-    for (const r of metaRows) { state[r.key] = JSON.parse(r.data); metaCache.set(r.key, r.data); }
+    for (const r of meta) { state[r.key] = JSON.parse(r.data); metaCache.set(r.key, r.data); }
     const collections = state.$collections || [];
     delete state.$collections;
     metaCache.delete('$collections');
     this.cache = new Map([['$meta', metaCache]]);
     for (const c of collections) { state[c] = []; this.cache.set(c, new Map()); }
-    let lo = 0, hi = 0;
-    for (const r of this.db.prepare('SELECT coll, id, seq, data FROM entities ORDER BY coll, seq').iterate()) {
+    for (const r of rows) {
       if (!state[r.coll]) { state[r.coll] = []; this.cache.set(r.coll, new Map()); }
       state[r.coll].push(JSON.parse(r.data));
       this.cache.get(r.coll).set(r.id, r.data);
-      lo = Math.min(lo, r.seq); hi = Math.max(hi, r.seq);
     }
-    this.lo = lo - 1; this.hi = hi + 1;
     this.state = state;
-    return true;
+    this.rev = head?.rev ?? 0;
   }
 
-  /** Replace everything (first run, or an owner reset). */
-  replaceAll(state) {
-    const collections = Object.keys(state).filter((k) => Array.isArray(state[k]));
-    this.cache = new Map([['$meta', new Map()]]);
-    tx(this.db, () => {
-      this.db.exec('DELETE FROM entities; DELETE FROM meta;');
-      this.q.meta.run('$collections', JSON.stringify(collections));
-      for (const [k, v] of Object.entries(state)) {
-        if (Array.isArray(v)) {
-          const m = new Map();
-          v.forEach((e, i) => { const j = JSON.stringify(e); this.q.upsert.run(k, e.id, i, j); m.set(e.id, j); });
-          this.cache.set(k, m);
-        } else {
-          const j = JSON.stringify(v);
-          this.q.meta.run(k, j);
-          this.cache.get('$meta').set(k, j);
-        }
+  /** Apply a committed change (from this or another instance) to memory. */
+  absorb(ops) {
+    this.state = applyOps(this.state, ops);
+    for (const op of ops) {
+      if (op.meta) { this.cache.get('$meta').set(op.meta, JSON.stringify(op.value)); continue; }
+      if (!this.cache.has(op.coll)) this.cache.set(op.coll, new Map());
+      const c = this.cache.get(op.coll);
+      for (const e of [...op.start, ...op.end, ...op.update]) c.set(e.id, JSON.stringify(e));
+      for (const id of op.del) c.delete(id);
+    }
+  }
+
+  /** Bring memory up to `target` using the change log, or reload everything if that is not possible. */
+  async catchUp(src, target) {
+    if (this.state && target > this.rev) {
+      const list = await src.changesSince(this.rev);
+      const usable = list.length && list[0].rev === this.rev + 1 && list.at(-1).rev >= target && !list.some((c) => c.ops === '"reset"');
+      if (usable) {
+        for (const c of list) { this.absorb(JSON.parse(c.ops)); this.rev = c.rev; }
+        return;
       }
-    });
-    this.lo = -1;
-    this.hi = Math.max(0, ...collections.map((c) => state[c].length)) + 1;
-    this.state = state;
-    this.rev += 1;
-    for (const l of this.listeners) l({ type: 'reset', rev: this.rev });
+    }
+    if (!this.state || target !== this.rev) this.load(await src.loadAll());
+  }
+
+  /** Cheap check (one small query) that memory matches the database. */
+  async sync() {
+    const rev = await this.db.headRev();
+    if (rev == null) throw new Error('The database is empty.');
+    if (!this.state || rev !== this.rev) await this.catchUp(this.db, rev);
+  }
+
+  /* ---------------- Writing ---------------- */
+
+  /** Run writes one at a time on this instance (the database lock covers other instances). */
+  serial(fn) {
+    const run = this.queue.then(fn, fn);
+    this.queue = run.catch(() => {});
+    return run;
   }
 
   /**
-   * Work out what changed between the live state and a draft.
+   * Work out what changed between memory and a draft.
    * ops: [{ coll, start: [..], end: [..], update: [..], del: [ids] }] and [{ meta: key, value }]
    */
   diff(next) {
     const ops = [];
     const writes = [];
+    let newColl = false;
     for (const [k, v] of Object.entries(next)) {
       if (Array.isArray(v)) {
         const old = this.cache.get(k) || new Map();
+        if (!this.cache.has(k)) newColl = true;
         const seen = new Set();
         const op = { coll: k, start: [], end: [], update: [], del: [] };
         let leading = true;
@@ -116,55 +106,122 @@ export class Engine {
           const j = JSON.stringify(e);
           const prev = old.get(e.id);
           if (prev === undefined) {
-            (leading && old.size > 0 ? op.start : op.end).push(e);
-            writes.push({ k, e, j, place: leading && old.size > 0 ? 'start' : 'end' });
+            const place = leading && old.size > 0 ? 'start' : 'end';
+            op[place].push(e);
+            writes.push({ k, id: e.id, j, place });
           } else {
             leading = false;
-            if (prev !== j) { op.update.push(e); writes.push({ k, e, j, place: 'keep' }); }
+            if (prev !== j) { op.update.push(e); writes.push({ k, id: e.id, j, place: 'keep' }); }
           }
         }
         for (const id of old.keys()) if (!seen.has(id)) { op.del.push(id); writes.push({ k, id, place: 'del' }); }
         if (op.start.length || op.end.length || op.update.length || op.del.length) ops.push(op);
-        if (!this.cache.has(k)) writes.push({ k, place: 'newColl' });
       } else {
         const j = JSON.stringify(v);
         if (this.cache.get('$meta').get(k) !== j) { ops.push({ meta: k, value: v }); writes.push({ k, j, place: 'meta' }); }
       }
     }
-    return { ops, writes };
+    return { ops, writes, newColl };
   }
 
-  /** Persist a draft as the new state. Returns the change, or null when nothing changed. */
-  commit(next, info = {}) {
-    const { ops, writes } = this.diff(next);
-    if (!ops.length) { this.state = next; return null; }
-    tx(this.db, () => {
+  /**
+   * Run `fn(draft)` against the latest state and save what it changed.
+   * fn returns anything; { abort: true } means "change nothing".
+   * Resolves to { out, change } where change is { rev, ops } or null when nothing changed.
+   */
+  mutate(fn) {
+    return this.serial(() => this.db.tx(async (t) => {
+      const head = await t.lockHead();
+      if (!head) throw new Error('The database is empty.');
+      if (!this.state || head.rev !== this.rev) await this.catchUp(t, head.rev);
+      const draft = structuredClone(this.state);
+      const out = await fn(draft);
+      if (out?.abort) return { out, change: null };
+      const { ops, writes, newColl } = this.diff(draft);
+      if (!ops.length) return { out, change: null };
+
+      let { lo, hi } = head;
       const startCount = {};
       for (const w of writes) if (w.place === 'start') startCount[w.k] = (startCount[w.k] || 0) + 1;
       const startSeq = {};
-      for (const [k, n] of Object.entries(startCount)) { startSeq[k] = this.lo - n + 1; this.lo -= n; }
-      let newColl = false;
+      for (const [k, n] of Object.entries(startCount)) { startSeq[k] = lo - n + 1; lo -= n; }
+      const rows = [];
+      const dels = [];
       for (const w of writes) {
-        if (w.place === 'meta') { this.q.meta.run(w.k, w.j); this.cache.get('$meta').set(w.k, w.j); continue; }
-        if (w.place === 'newColl') { newColl = true; continue; }
-        if (!this.cache.has(w.k)) this.cache.set(w.k, new Map());
-        const c = this.cache.get(w.k);
-        if (w.place === 'del') { this.q.del.run(w.k, w.id); c.delete(w.id); continue; }
-        const seq = w.place === 'start' ? startSeq[w.k]++ : w.place === 'end' ? this.hi++ : 0;
-        this.q.upsert.run(w.k, w.e.id, seq, w.j); // seq is ignored on update (ON CONFLICT keeps the old one)
-        c.set(w.e.id, w.j);
+        if (w.place === 'meta') await t.meta(w.k, w.j);
+        else if (w.place === 'del') dels.push({ coll: w.k, id: w.id });
+        else rows.push({ coll: w.k, id: w.id, seq: w.place === 'start' ? startSeq[w.k]++ : w.place === 'end' ? hi++ : 0, data: w.j });
       }
-      if (newColl) this.q.meta.run('$collections', JSON.stringify(Object.keys(next).filter((k) => Array.isArray(next[k]))));
-    });
-    this.state = next;
-    this.rev += 1;
-    const change = { type: 'patch', rev: this.rev, ops, ...info };
-    for (const l of this.listeners) l(change);
-    return change;
+      await t.upsertMany(rows); // seq is ignored on update (the old one is kept)
+      await t.delMany(dels);
+      if (newColl) await t.meta('$collections', JSON.stringify(Object.keys(draft).filter((k) => Array.isArray(draft[k]))));
+      const rev = head.rev + 1;
+      await t.setHead(rev, lo, hi);
+      await t.addChange(rev, JSON.stringify(ops));
+      return { out, change: { rev, ops }, draft, writes };
+    }).then((r) => {
+      // Only after the transaction committed: memory follows the database.
+      if (r.change) {
+        this.state = r.draft;
+        for (const w of r.writes) {
+          if (w.place === 'meta') { this.cache.get('$meta').set(w.k, w.j); continue; }
+          if (!this.cache.has(w.k)) this.cache.set(w.k, new Map());
+          if (w.place === 'del') this.cache.get(w.k).delete(w.id); else this.cache.get(w.k).set(w.id, w.j);
+        }
+        this.rev = r.change.rev;
+      }
+      return { out: r.out, change: r.change };
+    }));
   }
 
-  subscribe(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
-}
+  /** Replace everything: first run on an empty database, or an owner's demo reset. */
+  replaceAll(state) {
+    return this.serial(() => this.db.tx(async (t) => {
+      await t.lockEmpty();
+      const head = await t.lockHead();
+      const rev = (head?.rev ?? 0) + 1;
+      const collections = Object.keys(state).filter((k) => Array.isArray(state[k]));
+      await t.clearAll();
+      await t.meta('$collections', JSON.stringify(collections));
+      const rows = [];
+      let hi = 0;
+      for (const [k, v] of Object.entries(state)) {
+        if (Array.isArray(v)) { v.forEach((e, i) => rows.push({ coll: k, id: e.id, seq: i, data: JSON.stringify(e) })); hi = Math.max(hi, v.length); }
+        else await t.meta(k, JSON.stringify(v));
+      }
+      await t.upsertMany(rows);
+      await t.setHead(rev, -1, hi + 1);
+      await t.addChange(rev, '"reset"'); // tells other instances and browsers to reload
+      return t.loadAll();
+    }).then((all) => { this.load(all); return this.rev; }));
+  }
 
-/** Apply ops to a state object without mutating it (same code runs in the browser). */
-export { applyOps } from '../src/store/patch.js';
+  /** Seed an empty database exactly once, even when several instances start together. */
+  seedIfEmpty(build) {
+    return this.serial(() => this.db.tx(async (t) => {
+      await t.lockEmpty();
+      if (!(await t.isEmpty())) return false;
+      return true;
+    })).then(async (empty) => {
+      if (!empty) return false;
+      const state = await build();
+      // Check again inside the write: another instance may have seeded meanwhile.
+      return this.serial(() => this.db.tx(async (t) => {
+        await t.lockEmpty();
+        if (!(await t.isEmpty())) return false;
+        const collections = Object.keys(state).filter((k) => Array.isArray(state[k]));
+        await t.clearAll();
+        await t.meta('$collections', JSON.stringify(collections));
+        const rows = [];
+        let hi = 0;
+        for (const [k, v] of Object.entries(state)) {
+          if (Array.isArray(v)) { v.forEach((e, i) => rows.push({ coll: k, id: e.id, seq: i, data: JSON.stringify(e) })); hi = Math.max(hi, v.length); }
+          else await t.meta(k, JSON.stringify(v));
+        }
+        await t.upsertMany(rows);
+        await t.setHead(1, -1, hi + 1);
+        return true;
+      }));
+    });
+  }
+}

@@ -8,6 +8,18 @@ export default {
   reactStrictMode: true,
   poweredByHeader: false,
   devIndicators: false,
+  agentRules: false,
   turbopack: { root },
   outputFileTracingRoot: root,
+  serverExternalPackages: ['postgres'],
+  async headers() {
+    return [{
+      source: '/:path*',
+      headers: [
+        { key: 'X-Content-Type-Options', value: 'nosniff' },
+        { key: 'X-Frame-Options', value: 'DENY' },
+        { key: 'Referrer-Policy', value: 'same-origin' },
+      ],
+    }];
+  },
 };
