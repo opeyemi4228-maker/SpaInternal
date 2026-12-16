@@ -14,6 +14,7 @@ import { nowTs } from '../lib/clock.js';
 import { validate, findSlots, shiftRecord } from '../lib/availability.js';
 import { uid, fmtTime, naira, addDays, diffDays, isoDate } from '../lib/format.js';
 import { access, can } from '../lib/permissions.js';
+import { PRIORITY, REPEAT, canSeeTask, dayLabel, isOpen, managesTasks, nextDue, timeToMins } from '../lib/tasks.js';
 
 const fail = (error) => ({ abort: true, error });
 const byId = (arr, id) => arr.find((x) => x.id === id);
@@ -304,6 +305,55 @@ export function campaignAudience(s, segment, channel, today) {
   if (!seg) return [];
   return s.clients.filter((c) => c.marketing?.[key] && seg[1](c, lastVisit(s, c.id), today));
 }
+
+/* ---- Tasks ---- */
+const TASK_LOG_MAX = 120;
+function taskLog(t, h, kind, text = '') {
+  t.activity ||= [];
+  t.activity.push({ id: uid('ta'), ts: nowTs(), by: h.user.id, kind, text });
+  if (t.activity.length > TASK_LOG_MAX) t.activity.splice(0, t.activity.length - TASK_LOG_MAX);
+}
+/** Who a user may give work to: managers anyone active (the manager not the owner), others only themselves. */
+function assignableError(s, user, staffId) {
+  const st = byId(s.staff, staffId);
+  if (!st || st.active === false) return 'Choose someone on the team.';
+  if (!managesTasks(user.role)) return staffId === user.id ? null : 'You can only add tasks for yourself.';
+  if (user.role !== 'owner' && st.role === 'owner') return 'Only the owner can give tasks to the owner.';
+  return null;
+}
+function cleanChecklist(list, old = []) {
+  if (!Array.isArray(list)) return old;
+  const out = [];
+  for (const x of list.slice(0, 30)) {
+    const label = str(typeof x === 'string' ? x : x?.label, 120);
+    if (!label) continue;
+    const prev = x && typeof x === 'object' && x.id ? old.find((o) => o.id === x.id) : null;
+    out.push({ id: prev?.id ?? uid('ck'), label, done: prev ? prev.done : false, doneBy: prev?.doneBy ?? null });
+  }
+  return out;
+}
+/** The task, if this user may see it. Hidden tasks look the same as missing ones. */
+const taskFor = (s, user, id) => { const t = byId(s.tasks || [], id); return t && canSeeTask(t, user) ? t : null; };
+const isAssignee = (t, user) => t.assignee === user.id;
+function finishTask(s, h, t) {
+  t.status = 'done';
+  t.completedAt = nowTs();
+  t.completedOn = h.now.today;
+  t.extension = t.extension?.status === 'pending' ? { ...t.extension, status: 'dropped' } : t.extension;
+  if (t.repeat && t.repeat !== 'none') {
+    const due = nextDue(t.due, t.repeat, h.now.today);
+    const next = {
+      ...structuredClone(t), id: uid('tk'), status: 'todo', due, createdAt: nowTs(), completedAt: null, completedOn: null, startedAt: null,
+      reviewedBy: null, extension: null, activity: [], previousId: t.id,
+      checklist: (t.checklist || []).map((c) => ({ ...c, id: uid('ck'), done: false, doneBy: null })),
+    };
+    taskLog(next, h, 'repeat', `Repeats ${REPEAT[t.repeat].toLowerCase()}`);
+    s.tasks.unshift(next);
+    return next;
+  }
+  return null;
+}
+
 
 /* ====================================================================
    The registry
@@ -1087,6 +1137,202 @@ export const ACTIONS = {
       audience.forEach((c) => logMessage(s, c, a.channel.toLowerCase(), `Campaign: ${str(a.name, 80)}`));
       h.audit('campaign.send', str(a.name, 80), '—', `${audience.length} recipients`);
       return { sent: audience.length };
+    },
+  },
+
+  /* ---- Tasks & deadlines ---- */
+  'task.save': {
+    cap: 'tasks',
+    run: (s, h, a) => {
+      const f = a.fields || {};
+      const u = h.user;
+      const full = managesTasks(u.role);
+      const title = str(f.title, 120);
+      if (!title) return fail('Give the task a title.');
+      if (!isDate(f.due)) return fail('Choose a deadline.');
+      const dueTime = f.dueTime && timeToMins(f.dueTime) != null ? f.dueTime : null;
+      const priority = PRIORITY[f.priority] ? f.priority : 'normal';
+      const repeat = REPEAT[f.repeat] ? f.repeat : 'none';
+      const branchId = f.branchId && (s.branches || []).some((b) => b.id === f.branchId) ? f.branchId : null;
+      const desc = str(f.desc, 2000);
+      s.tasks ||= [];
+
+      if (a.id) {
+        const t = taskFor(s, u, a.id);
+        if (!t) return fail('Task not found.');
+        if (!full && t.createdBy !== u.id) return fail('Only a manager can change a task they gave you. Ask for more time instead.');
+        if (!isOpen(t)) return fail('This task is finished. Reopen it to change it.');
+        const assignee = f.assignee ?? t.assignee;
+        if (assignee !== t.assignee) {
+          const err = assignableError(s, u, assignee);
+          if (err) return fail(err);
+          taskLog(t, h, 'assign', `${staffName(s, t.assignee)} → ${staffName(s, assignee)}`);
+          h.audit('task.reassign', title, staffName(s, t.assignee), staffName(s, assignee));
+          t.assignee = assignee;
+          if (t.status === 'review') t.status = 'doing';
+        }
+        if (t.due !== f.due || (t.dueTime ?? null) !== dueTime) {
+          taskLog(t, h, 'due', `Deadline ${dayLabel(t.due, t.dueTime)} → ${dayLabel(f.due, dueTime)}`);
+          if (t.extension?.status === 'pending') t.extension = { ...t.extension, status: 'dropped' };
+        }
+        if (t.priority !== priority) taskLog(t, h, 'priority', `${PRIORITY[t.priority]?.label ?? t.priority} → ${PRIORITY[priority].label}`);
+        Object.assign(t, { title, desc, due: f.due, dueTime, priority, repeat, branchId, checklist: cleanChecklist(f.checklist, t.checklist || []) });
+        if (full) t.review = t.assignee !== u.id && f.review !== false;
+        return { id: t.id };
+      }
+
+      if (f.due < h.now.today) return fail('The deadline is in the past.');
+      const people = [...new Set(Array.isArray(f.assignees) && f.assignees.length ? f.assignees : [u.id])].slice(0, 30);
+      for (const p of people) { const err = assignableError(s, u, p); if (err) return fail(err); }
+      const ids = [];
+      for (const p of people) {
+        const t = {
+          id: uid('tk'), title, desc, assignee: p, createdBy: u.id, createdAt: nowTs(), due: f.due, dueTime, priority, repeat, branchId,
+          status: 'todo', review: full && p !== u.id && f.review !== false, checklist: cleanChecklist(f.checklist), activity: [],
+          startedAt: null, completedAt: null, completedOn: null, reviewedBy: null, extension: null,
+        };
+        taskLog(t, h, 'create', p === u.id ? 'Added a to-do' : `Gave this to ${staffName(s, p)}`);
+        s.tasks.unshift(t);
+        ids.push(t.id);
+      }
+      if (people.some((p) => p !== u.id)) h.audit('task.assign', title, '—', people.map((p) => staffName(s, p)).join(', '));
+      return { ids, count: ids.length };
+    },
+  },
+  'task.status': {
+    cap: 'tasks',
+    run: (s, h, a) => {
+      const u = h.user;
+      const t = taskFor(s, u, a.id);
+      if (!t) return fail('Task not found.');
+      const full = managesTasks(u.role);
+      const mine = isAssignee(t, u) || (t.createdBy === u.id && t.assignee === u.id);
+      const note = str(a.note, 500);
+      const from = t.status;
+      switch (a.to) {
+        case 'doing':
+          if (!(mine || full) || !['todo', 'done'].includes(from)) return fail('This task can’t be started now.');
+          if (from === 'done' && t.review && !full) return fail('Ask a manager to reopen signed-off work.');
+          t.status = 'doing';
+          t.startedAt ||= nowTs();
+          if (from === 'done') { t.completedAt = null; t.completedOn = null; t.reviewedBy = null; }
+          taskLog(t, h, 'status', from === 'done' ? 'Reopened' : 'Started');
+          return {};
+        case 'todo':
+          if (!(mine || full) || from !== 'doing') return fail('Not possible.');
+          t.status = 'todo';
+          taskLog(t, h, 'status', 'Moved back to to do');
+          return {};
+        case 'done': {
+          if (!(mine || full) || !['todo', 'doing'].includes(from)) return fail('This task can’t be finished now.');
+          if ((t.checklist || []).some((c) => !c.done) && !a.force) return { abort: true, error: 'Some checklist steps are not ticked yet.', unticked: t.checklist.filter((c) => !c.done).length };
+          if (t.review && !full) {
+            t.status = 'review';
+            t.submittedAt = nowTs();
+            taskLog(t, h, 'status', note ? `Sent for sign-off: ${note}` : 'Sent for sign-off');
+            return { review: true };
+          }
+          if (note) taskLog(t, h, 'comment', note);
+          taskLog(t, h, 'status', 'Marked done');
+          const next = finishTask(s, h, t);
+          return { next: next?.due ?? null };
+        }
+        case 'approve': {
+          if (!full || from !== 'review') return fail('Only a manager can sign off work.');
+          t.reviewedBy = u.id;
+          taskLog(t, h, 'status', note ? `Signed off: ${note}` : 'Signed off');
+          h.audit('task.approve', t.title, staffName(s, t.assignee), 'done');
+          const next = finishTask(s, h, t);
+          return { next: next?.due ?? null };
+        }
+        case 'sendBack':
+          if (!full || from !== 'review') return fail('Only a manager can send work back.');
+          if (!note) return fail('Say what needs to change.');
+          t.status = 'doing';
+          t.submittedAt = null;
+          taskLog(t, h, 'sendBack', note);
+          return {};
+        case 'cancel':
+          if (!(full || t.createdBy === u.id) || !isOpen(t)) return fail('Only a manager can cancel this task.');
+          t.status = 'cancelled';
+          taskLog(t, h, 'status', note ? `Cancelled: ${note}` : 'Cancelled');
+          if (t.assignee !== u.id) h.audit('task.cancel', t.title, staffName(s, t.assignee), 'cancelled');
+          return {};
+        default:
+          return fail('Unknown status.');
+      }
+    },
+  },
+  'task.check': {
+    cap: 'tasks',
+    run: (s, h, a) => {
+      const t = taskFor(s, h.user, a.id);
+      if (!t || !(isAssignee(t, h.user) || managesTasks(h.user.role))) return fail('Task not found.');
+      if (!['todo', 'doing'].includes(t.status)) return fail('Start or reopen the task to tick steps.');
+      const c = (t.checklist || []).find((x) => x.id === a.itemId);
+      if (!c) return fail('Step not found.');
+      c.done = !c.done;
+      c.doneBy = c.done ? h.user.id : null;
+      if (c.done && t.status === 'todo') { t.status = 'doing'; t.startedAt ||= nowTs(); }
+      return { done: c.done };
+    },
+  },
+  'task.comment': {
+    cap: 'tasks',
+    run: (s, h, a) => {
+      const t = taskFor(s, h.user, a.id);
+      if (!t) return fail('Task not found.');
+      const text = str(a.text, 1000);
+      if (!text) return fail('Write a comment first.');
+      taskLog(t, h, 'comment', text);
+      return {};
+    },
+  },
+  'task.extend': {
+    cap: 'tasks',
+    run: (s, h, a) => {
+      const u = h.user;
+      const t = taskFor(s, u, a.id);
+      if (!t || !isOpen(t)) return fail('Task not found.');
+      if (!isAssignee(t, u) && !managesTasks(u.role)) return fail('Only the person doing the task can ask for more time.');
+      if (!isDate(a.date) || a.date <= t.due || a.date < h.now.today) return fail('Choose a new deadline after the current one.');
+      const reason = str(a.reason, 300);
+      if (managesTasks(u.role) || t.createdBy === u.id) {
+        taskLog(t, h, 'due', `Deadline ${dayLabel(t.due)} → ${dayLabel(a.date)}${reason ? `: ${reason}` : ''}`);
+        t.due = a.date;
+        t.extension = null;
+        return { applied: true };
+      }
+      if (!reason) return fail('Say why you need more time.');
+      t.extension = { date: a.date, reason, status: 'pending', at: nowTs(), by: u.id };
+      taskLog(t, h, 'extension', `Asked to move the deadline to ${dayLabel(a.date)}: ${reason}`);
+      return { applied: false };
+    },
+  },
+  'task.extendDecide': {
+    cap: 'tasks',
+    check: (s, u) => (managesTasks(u.role) ? null : 'Only a manager can decide this.'),
+    run: (s, h, a) => {
+      const t = taskFor(s, h.user, a.id);
+      if (!t || t.extension?.status !== 'pending') return fail('No request to decide.');
+      const ok = !!a.approve;
+      if (ok) { taskLog(t, h, 'due', `More time given: ${dayLabel(t.due)} → ${dayLabel(t.extension.date)}`); t.due = t.extension.date; }
+      else taskLog(t, h, 'extension', `More time refused${str(a.note, 300) ? `: ${str(a.note, 300)}` : ''}`);
+      h.audit(`task.extension.${ok ? 'approved' : 'refused'}`, t.title, staffName(s, t.assignee), ok ? t.due : 'refused');
+      t.extension = { ...t.extension, status: ok ? 'approved' : 'refused', decidedBy: h.user.id };
+      return {};
+    },
+  },
+  'task.delete': {
+    cap: 'tasks',
+    run: (s, h, a) => {
+      const t = taskFor(s, h.user, a.id);
+      if (!t) return fail('Task not found.');
+      const full = managesTasks(h.user.role);
+      if (!full && !(t.createdBy === h.user.id && t.assignee === h.user.id)) return fail('Only a manager can delete a task they gave you.');
+      s.tasks.splice(s.tasks.indexOf(t), 1);
+      if (t.assignee !== h.user.id) h.audit('task.delete', t.title, staffName(s, t.assignee), 'deleted');
+      return {};
     },
   },
 

@@ -35,6 +35,8 @@ const M = {
   production:   { owner: 'full', manager: 'full', frontdesk: 'none', therapist: 'none', attendant: 'none', inventory: 'full', accountant: 'view' },
   dental:       { owner: 'full', manager: 'view', frontdesk: 'none', therapist: 'none', attendant: 'none', inventory: 'none', accountant: 'view' },
   institute:    { owner: 'full', manager: 'full', frontdesk: 'own', therapist: 'none', attendant: 'none', inventory: 'none', accountant: 'view' },
+  /* Tasks & deadlines: full = give work to anyone and sign it off; own = your own tasks and to-dos */
+  tasks:        { owner: 'full', manager: 'full', frontdesk: 'own', therapist: 'own', attendant: 'own', inventory: 'own', accountant: 'own' },
 };
 
 export const access = (role, cap) => M[cap]?.[role] ?? 'none';

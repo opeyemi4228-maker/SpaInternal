@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { NavLink, useLocation, useNavigate } from '../lib/router';
 import {
   LayoutDashboard, CalendarDays, ConciergeBell, MessageCircle, Users, Package, ShoppingBag, UserCog, DoorOpen,
-  Sparkles, Gift, Megaphone, Building2, Syringe, FlaskConical, Smile, GraduationCap, BarChart3, Settings, Search, Moon, Sun, Bell, Menu, ChevronDown, ChevronRight, Clock, KeyRound, LogOut,
+  Sparkles, Gift, Megaphone, ListTodo, Building2, Syringe, FlaskConical, Smile, GraduationCap, BarChart3, Settings, Search, Moon, Sun, Bell, Menu, ChevronDown, ChevronRight, Clock, KeyRound, LogOut,
 } from 'lucide-react';
 import { useStore, useLookups } from '../store/store';
 import { can } from '../lib/permissions';
@@ -33,6 +33,7 @@ export const NAV = [
     { to: '/marketing', label: 'Marketing', icon: Megaphone, cap: 'marketing' },
   ] },
   { group: 'Operations', items: [
+    { to: '/tasks', label: 'Tasks & Deadlines', icon: ListTodo, cap: 'tasks', badge: 'tasks' },
     { to: '/staff', label: 'Staff & Rosters', icon: UserCog, cap: 'rosters', badge: 'staff' },
     { to: '/rooms', label: 'Rooms & Facilities', icon: DoorOpen, cap: 'rooms', badge: 'rooms' },
     { to: '/inventory', label: 'Inventory', icon: Package, cap: 'inventory', badge: 'stock' },

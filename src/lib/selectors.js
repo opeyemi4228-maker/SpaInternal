@@ -3,6 +3,7 @@ import { useStore } from '../store/store';
 import { addDays, diffDays, fmtTime, isoDate, naira, sum } from './format.js';
 import { ACTIVE } from './availability.js';
 import { can } from './permissions.js';
+import { dueState, managesTasks } from './tasks.js';
 
 export const saleNet = (s) => s.subtotal - s.discount - (s.refunded || 0);
 export const saleService = (s) => sum(s.items.filter((i) => i.kind === 'service'), (i) => i.price * i.qty);
@@ -127,6 +128,28 @@ export function useAlerts() {
     if (failed.length) add({ id: 'mfail', tone: 'warn', title: `${failed.length} membership payment failed`, detail: failed.map((f) => C[f.clientId]?.name).join(', '), to: '/memberships', cap: 'memberships' });
     if (mins >= 20 * 60 + 30 && !state.cashups.some((c) => c.date === today)) add({ id: 'cashup', tone: 'warn', title: 'Cash-up not done', detail: 'Run end-of-day cash-up before closing', to: '/front-desk?tab=cashup', cap: 'payments' });
 
+    // Tasks & deadlines
+    let taskCount = 0;
+    if (can(role, 'tasks')) {
+      const tasks = state.tasks || [];
+      const mineOpen = tasks.filter((t) => t.assignee === user.id && ['todo', 'doing'].includes(t.status));
+      const late = mineOpen.filter((t) => dueState(t, now) === 'overdue');
+      const dueToday = mineOpen.filter((t) => dueState(t, now) === 'today');
+      const names = (l) => l.slice(0, 2).map((t) => t.title).join(' · ');
+      if (late.length) add({ id: 'task_late', tone: 'critical', title: `You have ${late.length} overdue task${late.length > 1 ? 's' : ''}`, detail: names(late), to: '/tasks', cap: 'tasks' });
+      if (dueToday.length) add({ id: 'task_today', tone: 'info', title: `${dueToday.length} task${dueToday.length > 1 ? 's' : ''} due today`, detail: names(dueToday), to: '/tasks', cap: 'tasks' });
+      taskCount = late.length + dueToday.length;
+      if (managesTasks(role)) {
+        const teamLate = tasks.filter((t) => t.assignee !== user.id && ['todo', 'doing'].includes(t.status) && dueState(t, now) === 'overdue');
+        const review = tasks.filter((t) => t.status === 'review');
+        const ext = tasks.filter((t) => t.extension?.status === 'pending' && ['todo', 'doing'].includes(t.status));
+        if (teamLate.length) add({ id: 'task_team_late', tone: 'warn', title: `${teamLate.length} team task${teamLate.length > 1 ? 's' : ''} overdue`, detail: names(teamLate), to: '/tasks?tab=board&show=overdue', cap: 'tasks' });
+        if (review.length) add({ id: 'task_review', tone: 'warn', title: `${review.length} task${review.length > 1 ? 's' : ''} waiting for your sign-off`, detail: names(review), to: '/tasks?tab=board&show=review', cap: 'tasks' });
+        if (ext.length) add({ id: 'task_ext', tone: 'info', title: `${ext.length} request${ext.length > 1 ? 's' : ''} for more time`, detail: names(ext), to: '/tasks?tab=board&show=extension', cap: 'tasks' });
+        taskCount += review.length + ext.length;
+      }
+    }
+
     // Filter by what the current role may see
     const visibleTo = (a) => !a.cap || (can(role, a.cap) && (!a.staffId || role !== 'therapist' || a.staffId === user.id));
     const visible = list.filter(visibleTo);
@@ -141,6 +164,7 @@ export function useAlerts() {
         staff: leave,
         rooms: state.rooms.filter((r) => r.status === 'needs_cleaning').length + state.tickets.filter((t) => t.status !== 'fixed' && t.priority === 'high').length,
         stock: low.length,
+        tasks: taskCount,
       },
     };
   }, [state, now, role, user]);

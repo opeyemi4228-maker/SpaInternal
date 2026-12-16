@@ -3,6 +3,7 @@
  * real boundary: data a role may not see never leaves the server.
  */
 import { access, can } from '../src/lib/permissions.js';
+import { canSeeTask } from '../src/lib/tasks.js';
 
 const SECRET_STAFF = ['passwordHash', 'pinHash', 'pin'];
 const SECRET_SETTINGS = ['managerPin'];
@@ -82,6 +83,7 @@ export function viewEntity(coll, e, ctx) {
       delete out.passwordHash; // the requested password stays on the server
       return out;
     }
+    case 'tasks': return canSeeTask(e, user) ? e : null; // your own work, or everything for managers
     case 'leaveRequests':
     case 'swaps': {
       if (can(role, 'approve')) return e;
