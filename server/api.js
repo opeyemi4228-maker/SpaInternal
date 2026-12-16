@@ -51,6 +51,7 @@ function prepareSeed() {
     if (!DEMO && st.role === 'owner' && process.env.OWNER_EMAIL) st.email = process.env.OWNER_EMAIL.toLowerCase();
     delete st.pin;
   }
+  s.loginMode = DEMO ? 'demo' : 'live';
   delete s.settings.managerPin;
   s.settings.autoNoShow ??= false;
   s.messageLog ||= [];
@@ -76,8 +77,17 @@ async function boot() {
   const { change } = await engine.mutate((s) => {
     s.accessRequests ||= [];
     migrateEsb(s, { today: getNow().today, demo: DEMO, staffSecret });
+    // Demo mode lists every login on the sign-in page, so they must all work. A database
+    // first set up with DEMO=0 has private passwords: switch it to the demo ones, once.
+    if (DEMO && s.loginMode !== 'demo') {
+      for (const st of s.staff) {
+        st.passwordHash = hashSecret(DEMO_PASSWORD);
+        if (DEMO_PINS[st.role]) st.pinHash = hashSecret(DEMO_PINS[st.role]);
+      }
+      s.loginMode = 'demo';
+    }
   });
-  if (change) console.log('Upgraded the database to ESB Brand (5 branches).');
+  if (change) console.log('Upgraded the database (ESB Brand, demo logins).');
   const auth = createAuth(db, () => engine.state);
   return { db, engine, auth };
 }

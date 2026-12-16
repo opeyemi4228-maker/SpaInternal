@@ -9,6 +9,7 @@ export default {
   poweredByHeader: false,
   devIndicators: false,
   agentRules: false,
+  experimental: { agentUpgrade: false },
   turbopack: { root },
   outputFileTracingRoot: root,
   serverExternalPackages: ['postgres'],
