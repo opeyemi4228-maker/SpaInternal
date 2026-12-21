@@ -39,7 +39,7 @@ export default function Procedures() {
         <KpiCard label={full ? 'Certifications expiring' : 'For you to read'} value={full ? certExpiring.length : unread.length} sub={full ? 'in the next 60 days' : unread.length ? 'new or updated protocols' : 'you’re up to date'} icon={BookOpenCheck} onClick={full ? undefined : () => setShow('unread')} />
         <KpiCard label="Need a patch test" value={procs.filter((p) => p.patchTest?.required).length} sub="before the first session" icon={AlertTriangle} />
       </section>
-      {unread.length > 0 && <div className="callout info"><BookOpenCheck size={16} /><div><b>{unread.length} protocol{unread.length > 1 ? 's' : ''} for you to read and confirm.</b> {unread.slice(0, 3).map((p) => p.name).join(', ')}{unread.length > 3 ? '…' : ''} <button className="btn xs" style={{ marginLeft: 8 }} onClick={() => setShow('unread')}>Show</button></div></div>}
+      {unread.length > 0 && <div className="callout info"><BookOpenCheck size={16} /><div><b>{unread.length} protocol{unread.length > 1 ? 's' : ''} for you to read and confirm.</b> {unread.slice(0, 3).map((p) => p.name).join(', ')}{unread.length > 3 ? '…' : ''} {show !== 'unread' && <button className="btn xs" style={{ marginLeft: 8 }} onClick={() => setShow('unread')}>Show</button>}</div></div>}
       <div className="cx-toolbar">
         <SearchBox value={q} onChange={setQ} placeholder="Search treatments, codes, concerns" />
         <Pills label="Show" value={show} onChange={setShow} options={[{ value: 'all', label: 'All' }, { value: 'active', label: 'Approved' }, { value: 'draft', label: 'Drafts' }, ...(unread.length ? [{ value: 'unread', label: 'To read', count: unread.length }] : [])]} />

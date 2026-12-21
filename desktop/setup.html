@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Set up ESB Brand</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'">
+<style>
+body{margin:0;padding:36px 40px;font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;color:#1d2a26;background:#f2f3ee}
+h1{margin:0 0 6px;font-size:27px;font-weight:600;letter-spacing:-.02em}p{margin:0;color:#55625d}
+label.c{display:flex;gap:14px;margin-top:14px;padding:18px;border:2px solid #dcdfd6;border-radius:18px;background:#fff;cursor:pointer}
+label.c:has(input:checked){border-color:#1d4a42}label.c b{display:block;font-size:16px}label.c small{color:#55625d;font-size:13.5px}
+input[type=radio]{margin-top:4px;width:18px;height:18px;accent-color:#1d4a42;flex:none}
+#u{display:none;margin-top:14px}#u.on{display:block}#u input{box-sizing:border-box;width:100%;height:46px;padding:0 14px;border:1px solid #c4cabf;border-radius:12px;font:inherit}
+button{margin-top:22px;width:100%;height:50px;border:0;border-radius:99px;background:#1d2a26;color:#fff;font:600 16px system-ui;cursor:pointer}button:disabled{opacity:.55}
+button:focus-visible,input:focus-visible{outline:3px solid #d6b26e;outline-offset:2px}#e{min-height:22px;margin-top:12px;color:#a8322a;font-weight:550}
+</style></head><body>
+<h1>Where should ESB Brand keep its data?</h1><p>You can change this later in File, “Where the data is kept…”.</p>
+<form id="f">
+<label class="c"><input type="radio" name="m" value="local" checked><span><b>On this computer</b><small>Works without internet, always. Only this computer sees the data. Starts with sample data to try it out.</small></span></label>
+<label class="c"><input type="radio" name="m" value="server"><span><b>On the ESB server</b><small>Every branch and device sees the same data. If the internet drops, keep working: it’s sent when it’s back.</small></span></label>
+<div id="u"><label for="url">Server address</label><input id="url" placeholder="https://" autocomplete="off" spellcheck="false"></div>
+<div id="e" role="alert"></div><button id="b">Start</button></form>
+<script src="setup.js"></script></body></html>

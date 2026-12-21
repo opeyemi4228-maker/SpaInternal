@@ -29,11 +29,12 @@ export default function Rooms() {
   return (
     <>
       <div className="page-head"><div><h1 className="page-title">Rooms & facilities</h1><p className="page-sub">Room status, wet-area safety logs, maintenance and inspection-ready checklists</p></div></div>
-      <Tabs value={tab} onChange={(t) => setParams({ tab: t })} tabs={[{ id: 'board', label: 'Status board' }, { id: 'wet', label: 'Wet-area logs' }, { id: 'tickets', label: 'Maintenance' }, { id: 'checklists', label: 'Checklists' }]} />
+      <Tabs value={tab} onChange={(t) => setParams({ tab: t })} tabs={[{ id: 'board', label: 'Status board' }, { id: 'wet', label: 'Wet-area logs' }, { id: 'tickets', label: 'Maintenance' }, { id: 'checklists', label: 'Checklists' }, { id: 'equipment', label: 'Equipment' }]} />
       {tab === 'board' && <Board />}
       {tab === 'wet' && <WetLogs />}
       {tab === 'tickets' && <Tickets />}
       {tab === 'checklists' && <Checklists />}
+      {tab === 'equipment' && <Equipment />}
     </>
   );
 }
@@ -234,7 +235,7 @@ function Tickets() {
         <Modal size="sm" title="Report an issue" onClose={() => setAdding(false)} footer={<><button className="btn" onClick={() => setAdding(false)}>Cancel</button><button className="btn primary" disabled={!f.title.trim()} onClick={async () => {
           const r = await run('ticket.create', f);
           if (r.abort) return toast(r.error, 'error');
-          toast('Ticket created · manager notified'); setAdding(false); setF({ ...f, title: '' });
+          toast('Ticket created. High-priority ones show in managers’ alerts'); setAdding(false); setF({ ...f, title: '' });
         }}>Create ticket</button></>}>
           <div className="stack" style={{ gap: 12 }}>
             <div className="field"><label>Room / area</label><select className="select" value={f.target} onChange={(e) => setF({ ...f, target: e.target.value })}>{state.rooms.map((r) => <option key={r.id} value={r.id}>{r.name} · {r.label}</option>)}</select></div>
@@ -275,5 +276,64 @@ function Checklists() {
         </div>
       </div>
     </div>
+  );
+}
+
+/** Machines a treatment needs. A slot is only offered when one is free. */
+function Equipment() {
+  const { state, role, run, toast } = useStore();
+  const [edit, setEdit] = useState(null);
+  const manager = role === 'owner' || role === 'manager';
+  const list = state.equipment || [];
+  const branch = (id) => state.branches?.find((b) => b.id === id)?.short ?? '—';
+  const usedBy = (id) => state.services.filter((s) => (s.equipment || []).includes(id));
+  const toggle = async (e) => { const r = await run('equipment.save', { id: e.id, fields: { ...e, status: e.status === 'ok' ? 'out_of_order' : 'ok' } }); if (r.abort) return toast(r.error, 'error'); toast(e.status === 'ok' ? `${e.name} marked out of order: its treatments can’t be booked` : `${e.name} back in service`); };
+  return (
+    <div className="card">
+      <div className="card-head">
+        <div><div className="card-title">Equipment</div><div className="card-sub">Before a slot is offered, the booking checks the therapist, the room and the equipment the treatment needs.</div></div>
+        {manager && <button className="btn sm primary" onClick={() => setEdit({})}><Plus size={14} />Add equipment</button>}
+      </div>
+      <div className="list mt-8">
+        {list.map((e) => {
+          const svcs = usedBy(e.id);
+          return (
+            <div key={e.id} className="list-item" style={{ alignItems: 'flex-start' }}>
+              <Wrench size={18} className="muted" style={{ marginTop: 2 }} />
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div className="small strong">{e.name} <span className="xs muted">× {e.qty} · {branch(e.branchId)}</span></div>
+                <div className="xs muted">{svcs.length ? `Needed for ${[...new Set(svcs.map((s) => s.name))].join(', ')}` : 'Not linked to any treatment yet. Link it in Services & pricing.'}</div>
+                {e.note && <div className="xs ink-2">{e.note}</div>}
+              </div>
+              <Badge tone={e.status === 'ok' ? 'good' : 'critical'} dot>{e.status === 'ok' ? 'Working' : 'Out of order'}</Badge>
+              {manager && <button className="btn xs" onClick={() => toggle(e)}>{e.status === 'ok' ? 'Out of order' : 'Fixed'}</button>}
+              {manager && <button className="btn xs ghost" onClick={() => setEdit(e)}>Edit</button>}
+            </div>
+          );
+        })}
+        {!list.length && <Empty title="No equipment yet" />}
+      </div>
+      {edit && <EquipmentModal e={edit.id ? edit : null} onClose={() => setEdit(null)} />}
+    </div>
+  );
+}
+
+function EquipmentModal({ e, onClose }) {
+  const { state, run, toast } = useStore();
+  const [f, setF] = useState({ name: e?.name ?? '', qty: e?.qty ?? 1, branchId: e?.branchId ?? 'br_spa', status: e?.status ?? 'ok', note: e?.note ?? '' });
+  const save = async () => { const r = await run('equipment.save', { id: e?.id, fields: f }); if (r.abort) return toast(r.error, 'error'); toast(e ? 'Equipment updated' : 'Equipment added'); onClose(); };
+  const remove = async () => { if (!window.confirm(`Remove ${e.name}? Treatments that needed it will no longer check it.`)) return; const r = await run('equipment.save', { id: e.id, remove: true }); if (r.abort) return toast(r.error, 'error'); toast('Removed'); onClose(); };
+  return (
+    <Modal size="sm" title={e ? `Edit ${e.name}` : 'Add equipment'} onClose={onClose}
+      footer={<>{e && <button className="btn danger" style={{ marginRight: 'auto' }} onClick={remove}>Remove</button>}<button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={!f.name.trim()} onClick={save}>Save</button></>}>
+      <div className="stack" style={{ gap: 12 }}>
+        <div className="field"><label htmlFor="eq-n">Name</label><input id="eq-n" className="input" value={f.name} onChange={(x) => setF({ ...f, name: x.target.value })} autoFocus /></div>
+        <div className="form-grid">
+          <div className="field"><label htmlFor="eq-q">How many</label><input id="eq-q" className="input num" type="number" min="1" max="50" value={f.qty} onChange={(x) => setF({ ...f, qty: x.target.value })} /></div>
+          <div className="field"><label htmlFor="eq-b">Branch</label><select id="eq-b" className="select" value={f.branchId} onChange={(x) => setF({ ...f, branchId: x.target.value })}>{(state.branches || []).map((b) => <option key={b.id} value={b.id}>{b.short}</option>)}</select></div>
+        </div>
+        <div className="field"><label htmlFor="eq-o">Note (optional)</label><input id="eq-o" className="input" value={f.note} onChange={(x) => setF({ ...f, note: x.target.value })} placeholder="e.g. Service due in March" /></div>
+      </div>
+    </Modal>
   );
 }

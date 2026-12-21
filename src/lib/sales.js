@@ -11,6 +11,15 @@ import { addDays } from './format.js';
 /* ---------------- Roles that sell ---------------- */
 export const isSeller = (st) => !!st && st.role === 'sales' && st.active !== false;
 export const sellers = (s) => (s.staff || []).filter(isSeller);
+/** Someone who has sold, even if they have since left: what they earned stays theirs. */
+const everSold = (st) => !!st && st.role === 'sales';
+/** The advisor looking after a client, or null when there is none or they no longer sell. */
+export const activeOwner = (s, client) => { const st = staffById(s, client?.ownerId); return isSeller(st) ? st : null; };
+/** Whose turn it is to receive the next client nobody brought in. */
+export function nextAdvisor(s) {
+  const team = sellers(s);
+  return team.length ? team[(team.findIndex((x) => x.id === s.assignCursor) + 1) % team.length] : null;
+}
 export const staffById = (s, id) => (s.staff || []).find((x) => x.id === id) ?? null;
 
 /* ---------------- Pipeline (§5.3) ---------------- */
@@ -67,8 +76,8 @@ export function creditFor(s, sale, rules) {
   if (Array.isArray(sale.credit) && sale.credit.length) return sale.credit; // a manager-approved split
   const client = sale.clientId ? (s.clients || []).find((c) => c.id === sale.clientId) : null;
   const ownerId = sale.ownerId !== undefined ? sale.ownerId : client?.ownerId ?? null;
-  const owner = isSeller(staffById(s, ownerId)) ? ownerId : null;
-  const seller = isSeller(staffById(s, sale.sellerId)) ? sale.sellerId : null;
+  const owner = everSold(staffById(s, ownerId)) ? ownerId : null;
+  const seller = everSold(staffById(s, sale.sellerId)) ? sale.sellerId : null;
   const one = (id) => (id ? [{ staffId: id, share: 1 }] : []);
   switch (rules.creditRule) {
     case 'owner': return one(owner || seller);
@@ -117,7 +126,7 @@ function orderLines(s, o) {
   const rules = rulesAt(s, date);
   const client = (s.clients || []).find((c) => c.id === o.clientId);
   const ownerId = o.ownerId !== undefined ? o.ownerId : client?.ownerId;
-  if (!rules.onlineToOwner || !isSeller(staffById(s, ownerId))) return [];
+  if (!rules.onlineToOwner || !everSold(staffById(s, ownerId))) return [];
   const base = (o.items || []).reduce((t, i) => t + i.price * i.qty, 0);
   const rate = rules.rates?.sales?.online ?? 0;
   return [{ staffId: ownerId, type: 'sold', ref: `Order #${o.number}`, orderId: o.id, date, client: client?.name ?? '—', item: `${o.items.length} item${o.items.length > 1 ? 's' : ''} online`, base, share: 1, rate: `${rate}%`, amount: (base * rate) / 100, online: true }];
@@ -148,7 +157,7 @@ export function commissionLines(s, month) {
     if (inMonth) lines.push(...base);
     for (const r of refundsIn) {
       const ratio = sale.total ? r.amount / sale.total : 0;
-      for (const l of base) if (l.type !== 'tip') lines.push({ ...l, type: 'clawback', date: r.date, item: `Refund · ${l.item}`, base: -l.base * ratio, amount: -l.amount * ratio });
+      for (const l of base) if (l.type !== 'tip') lines.push({ ...l, type: 'clawback', of: l.type, date: r.date, item: `Refund · ${l.item}`, base: -l.base * ratio, amount: -l.amount * ratio });
     }
   }
   for (const o of s.orders || []) {
@@ -176,6 +185,18 @@ export function commissionLines(s, month) {
   const period = (s.commissionPeriods || []).find((p) => p.id === month);
   for (const a of period?.adjustments || []) lines.push({ staffId: a.staffId, type: 'adjust', date: lagosDate(a.ts), ref: '—', client: '—', item: `Adjustment: ${a.reason}`, base: 0, rate: '—', amount: a.amount, adjId: a.id });
   return lines;
+}
+
+/** Commission lines between two dates (inclusive), across months. A running month's bonus counts on the last day asked for. */
+export function commissionBetween(s, from, to) {
+  const out = [];
+  for (let m = monthOf(from); m <= monthOf(to); m = monthOf(addDays(monthRange(m)[1], 1))) {
+    for (const l of commissionLines(s, m)) {
+      const date = ['tier', 'threshold'].includes(l.type) && l.date > to ? to : l.date;
+      if (date >= from && date <= to) out.push({ ...l, date });
+    }
+  }
+  return out;
 }
 
 export const LINE_TYPES = { sold: 'Sold', performed: 'Treatment', recommended: 'Product', tip: 'Tip', clawback: 'Refund', tier: 'Tier bonus', threshold: 'Threshold', adjust: 'Adjustment' };
@@ -219,3 +240,16 @@ export function unreadProtocols(s, user) {
 /* ---------------- Attendance (§11.9) ---------------- */
 export const GRACE_MINS = 10;
 export const minsOfDay = (ts) => { const [h, m] = new Date(ts).toLocaleTimeString('en-GB', { timeZone: 'Africa/Lagos', hour: '2-digit', minute: '2-digit', hour12: false }).split(':').map(Number); return h * 60 + m; };
+
+/** Everything that needs HR's attention soon: probation, documents, certifications. */
+export function hrAlerts(state, today) {
+  const soon = addDays(today, 60);
+  const out = [];
+  for (const s of state.staff) {
+    if (s.active === false) continue;
+    if (s.hr && !s.hr.confirmedOn && s.hr.probationEnd && s.hr.probationEnd >= addDays(today, -30) && s.hr.probationEnd <= addDays(today, 30)) out.push({ s, kind: 'probation', date: s.hr.probationEnd, label: 'Probation ends' });
+    for (const d of s.hr?.documents || []) if (d.expires && d.expires <= soon) out.push({ s, kind: 'document', date: d.expires, label: d.name });
+    for (const c of s.certifications || []) if (c.expires && c.expires <= soon) out.push({ s, kind: 'cert', date: c.expires, label: c.name });
+  }
+  return out.sort((a, b) => (a.date < b.date ? -1 : 1));
+}

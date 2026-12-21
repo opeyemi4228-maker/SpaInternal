@@ -1,32 +1,21 @@
 'use client';
 import { useMemo, useState } from 'react';
-import { AlarmClock, BadgeCheck, Building2, CalendarCheck, Clock, FileWarning, LogIn, LogOut, Plus, ShieldCheck, Trash2, UserCheck, Users } from 'lucide-react';
+import { AlarmClock, BadgeCheck, Building2, CalendarCheck, Clock, FileWarning, LogIn, LogOut, Plus, BookOpenCheck, Coins, ListTodo, CalendarDays, ShieldCheck, Trash2, UserCheck, Users } from 'lucide-react';
 import { useSearchParams } from '../lib/router';
+import SystemHero from '../components/SystemHero';
 import { useStore, useLookups } from '../store/store';
-import { Avatar, Drawer, Locked, Tabs } from '../components/ui';
+import { Avatar, Drawer, Locked } from '../components/ui';
 import { KpiCard } from '../components/dash';
 import { Pills, SearchBox } from '../components/commerce';
 import { addDays, diffDays, fmtDate, fmtTimeShort } from '../lib/format';
 import { ROLES, access, can } from '../lib/permissions';
 import { shiftRecord } from '../lib/availability';
-import { GRACE_MINS, minsOfDay, validCert } from '../lib/sales';
+import { GRACE_MINS, hrAlerts, validCert } from '../lib/sales';
 import { DEPARTMENTS, EMPLOYMENT_TYPES } from '../data/esb2';
 
 const clock = (ts) => new Date(ts).toLocaleTimeString('en-GB', { timeZone: 'Africa/Lagos', hour: '2-digit', minute: '2-digit' });
 const ATT = { ok: ['On time', 'good'], late: ['Late', 'warn'], excused: ['Late · excused', ''], unexcused: ['Late · not excused', 'bad'], unscheduled: ['Not rostered', 'info'] };
 
-/** Everything that needs HR's attention soon: probation, documents, certifications. */
-export function hrAlerts(state, today) {
-  const soon = addDays(today, 60);
-  const out = [];
-  for (const s of state.staff) {
-    if (s.active === false) continue;
-    if (s.hr && !s.hr.confirmedOn && s.hr.probationEnd && s.hr.probationEnd >= addDays(today, -30) && s.hr.probationEnd <= addDays(today, 30)) out.push({ s, kind: 'probation', date: s.hr.probationEnd, label: 'Probation ends' });
-    for (const d of s.hr?.documents || []) if (d.expires && d.expires <= soon) out.push({ s, kind: 'document', date: d.expires, label: d.name });
-    for (const c of s.certifications || []) if (c.expires && c.expires <= soon) out.push({ s, kind: 'cert', date: c.expires, label: c.name });
-  }
-  return out.sort((a, b) => (a.date < b.date ? -1 : 1));
-}
 
 export default function People() {
   const { role } = useStore();
@@ -43,14 +32,31 @@ export default function People() {
   ];
   return (
     <div className="cx">
-      <header className="cx-head"><div><h1 className="cx-title">People & HR</h1><p className="cx-lede">Clock in, see your record, and (for HR and managers) keep every employee’s file, attendance and certifications up to date.</p></div></header>
-      {tabs.length > 1 && <Tabs value={tab} onChange={(t) => setParams({ tab: t })} tabs={tabs} />}
+      <ErmHero tab={tab} go={(t) => setParams({ tab: t })} tabs={tabs.map((t) => t.id)} />
       {tab === 'me' && <Me />}
       {tab === 'overview' && <Overview onOpen={(id) => setParams({ tab: 'staff', id })} />}
       {tab === 'staff' && team && <StaffRecords />}
       {tab === 'attendance' && watch && <Attendance />}
     </div>
   );
+}
+
+/* ---------------- ERM header ---------------- */
+function ErmHero({ tab, go, tabs }) {
+  const { state, role, user, now } = useStore();
+  const staff = state.staff.filter((s) => s.active !== false);
+  const T = (id, icon, label, sub) => ({ icon, label, sub, on: tab === id, onClick: () => go(id) });
+  const mods = [
+    T('me', LogIn, 'Clock in & my record', 'Attendance, documents, certificates'),
+    tabs.includes('overview') && T('overview', FileWarning, 'Compliance', `${hrAlerts(state, now.today).length} certificates & documents to watch`),
+    tabs.includes('staff') && T('staff', Users, 'Employee records', `${staff.length} people · departments · probation`),
+    tabs.includes('attendance') && T('attendance', AlarmClock, 'Attendance', 'Who is in, who is late, exceptions'),
+    can(role, 'procedures') && { to: '/procedures', icon: BookOpenCheck, label: 'Procedures & training', sub: 'Protocols, certification, read-and-sign' },
+    can(role, 'tasks') && { to: '/tasks', icon: ListTodo, label: 'Tasks & deadlines', sub: 'Work given, due dates, sign-off' },
+    can(role, 'rosters') && { to: '/staff', icon: CalendarDays, label: 'Rosters & leave', sub: 'Shifts, leave requests, swaps' },
+    (can(role, 'commissions') || can(role, 'commissionRun')) && { to: '/commissions', icon: Coins, label: 'Commissions', sub: 'Earnings, targets, monthly run' },
+  ].filter(Boolean);
+  return <SystemHero kicker="ERM System" title="Employee Relationship Management" text={`Every ESB Brand employee in one place: their file, their time, their certificates, their training and what they earn. ${user.name.split(' ')[0]}, you see what your role allows.`} mods={mods} />;
 }
 
 /* ---------------- Me ---------------- */

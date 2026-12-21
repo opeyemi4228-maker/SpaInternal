@@ -106,7 +106,7 @@ export function Drawer({ title, sub, onClose, children, footer, head }) {
 
 export function Tabs({ tabs, value, onChange }) {
   return (
-    <div className="tabs" role="tablist">
+    <div className="tabs" role="tablist" ref={(el) => { const on = el?.querySelector('.tab.on'); if (on && el.dataset.on !== value) { el.dataset.on = value; el.scrollLeft = on.offsetLeft - el.offsetLeft - (el.clientWidth - on.offsetWidth) / 2; } }}>
       {tabs.map((t) => (
         <button key={t.id} role="tab" aria-selected={value === t.id} className={`tab ${value === t.id ? 'on' : ''}`} onClick={() => onChange(t.id)}>
           {t.label}{t.count != null && <Badge tone={value === t.id ? 'brand' : ''}>{t.count}</Badge>}
@@ -166,7 +166,9 @@ export function Toasts() {
     <div className="toasts" aria-live="polite">
       {toasts.map((t) => (
         <div key={t.id} className={`toast ${t.type}`}>
-          {t.type === 'error' ? <AlertTriangle size={16} /> : <CheckCircle2 size={16} />}{t.text}
+          {t.type === 'error' ? <AlertTriangle size={16} /> : <CheckCircle2 size={16} />}<span>{t.text}</span>
+          {t.action && <button type="button" className="toast-act" onClick={() => { t.close(); t.action.onClick(); }}>{t.action.label}</button>}
+          <button type="button" className="toast-x" aria-label="Dismiss" onClick={t.close}><X size={14} /></button>
         </div>
       ))}
     </div>

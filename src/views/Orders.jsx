@@ -6,6 +6,7 @@ import { useStore, useLookups } from '../store/store';
 import { Badge, Drawer, Empty, Locked, Person, Seg } from '../components/ui';
 import { ago, fmtDateTime, naira } from '../lib/format';
 import { can, canEdit } from '../lib/permissions';
+import { hello, useWhatsApp } from '../lib/whatsapp';
 
 const FLOW = ['placed', 'paid', 'packed', 'dispatched', 'delivered'];
 const LABEL = { placed: 'Placed', paid: 'Paid', packed: 'Packed', dispatched: 'Dispatched', delivered: 'Delivered' };
@@ -66,11 +67,12 @@ function OrderDrawer({ id, onClose }) {
   const next = FLOW[idx + 1];
   const editable = canEdit(role, 'orders');
   const c = L.client[o.clientId];
+  const { offer } = useWhatsApp();
   const advance = async () => {
     const r = await run('order.advance', { id, courier });
     if (r.abort) return toast(r.error, 'error');
     const verb = o.delivery === 'pickup' && next === 'dispatched' ? 'ready for pickup' : next;
-    toast(`Order #${o.number} ${verb} · ${c.name.split(' ')[0]} notified on WhatsApp`);
+    offer(`Order #${o.number} ${verb}`, c, hello(c, `your ESB order #${o.number} is now ${verb}.`));
   };
   const steps = FLOW.map((s) => (o.delivery === 'pickup' ? PICKUP_LABEL[s] ?? LABEL[s] : LABEL[s]));
   return (

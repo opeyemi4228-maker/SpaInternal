@@ -68,7 +68,23 @@ export const initials = (name = '') =>
 const AV = ['#2b6458', '#8a5a2b', '#3f5f8f', '#7a4b6e', '#5c6b2e', '#9a4a3a', '#2f6f7a', '#6b5b95'];
 export const avatarColor = (s = '') => AV[[...s].reduce((a, c) => a + c.charCodeAt(0), 0) % AV.length];
 
-export const uid = (p = 'id') => `${p}_${Math.random().toString(36).slice(2, 9)}${Date.now().toString(36).slice(-3)}`;
+let idSource = null; // { key, n: {}, r } while an action with a key runs (see lib/replay.js)
+export const setIdSource = (key) => { idSource = key ? { key, n: {}, r: 0 } : null; };
+
+export const uid = (p = 'id') => {
+  if (idSource) { idSource.n[p] = (idSource.n[p] || 0) + 1; return `${p}_${idSource.key}-${idSource.n[p]}`; }
+  return `${p}_${Math.random().toString(36).slice(2, 9)}${Date.now().toString(36).slice(-3)}`;
+};
+
+/** A random-looking upper-case code. With an action key it comes out the same on the device and the server. */
+export const randomCode = (len = 4) => {
+  let out = '';
+  if (!idSource) { while (out.length < len) out += Math.random().toString(36).slice(2); return out.slice(0, len).toUpperCase(); }
+  let h = 2166136261;
+  for (const c of `${idSource.key}#${(idSource.r += 1)}`) h = Math.imul(h ^ c.charCodeAt(0), 16777619) >>> 0;
+  while (out.length < len) { h ^= h << 13; h >>>= 0; h ^= h >>> 17; h ^= h << 5; h >>>= 0; out += (h % 36).toString(36); }
+  return out.toUpperCase();
+};
 export const sum = (arr, f = (x) => x) => arr.reduce((a, x) => a + (Number(f(x)) || 0), 0);
 export const groupBy = (arr, f) => arr.reduce((m, x) => ((m[f(x)] ||= []).push(x), m), {});
 export const clamp = (v, a, b) => Math.min(b, Math.max(a, v));

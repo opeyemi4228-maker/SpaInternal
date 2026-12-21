@@ -11,11 +11,18 @@
  *   Return { abort: true, error } to reject without saving anything.
  */
 import { nowTs } from '../lib/clock.js';
+import { CLINICAL_SKILLS, PLAN_STATUS } from '../lib/progress.js';
+import { isSeller, activeOwner } from '../lib/sales.js';
 import { validate, findSlots, shiftRecord } from '../lib/availability.js';
-import { uid, fmtTime, naira, addDays, diffDays, isoDate } from '../lib/format.js';
-import { access, can } from '../lib/permissions.js';
-import { ESB_ACTIONS } from './actionsEsb.js';
+import { uid, fmtTime, naira, addDays, diffDays, isoDate, randomCode } from '../lib/format.js';
+import { access, can, ROLES, REQUEST_ROLES } from '../lib/permissions.js';
+import { hrRecord } from '../data/esb2.js';
+import { ESB_ACTIONS, giveAdvisor, releaseBook } from './actionsEsb.js';
 import { PRIORITY, REPEAT, canSeeTask, dayLabel, isOpen, managesTasks, nextDue, timeToMins } from '../lib/tasks.js';
+import {
+  pointsForSale, TIERS, planFollowUps, followUpMessage, channelsFor, CALL_OUTCOMES, CONSENT_FORMS, PROGRAMMES, CONCERNS,
+  consentFormFor, validConsent,
+} from '../lib/crm.js';
 
 const fail = (error) => ({ abort: true, error });
 const byId = (arr, id) => arr.find((x) => x.id === id);
@@ -24,9 +31,17 @@ const first = (name = '') => name.split(' ')[0];
 const nextRef = (s) => `RS-${Math.max(4100, ...s.bookings.map((b) => Number(b.ref.slice(3)) || 0)) + 1}`;
 const isManager = (u) => u.role === 'owner' || u.role === 'manager';
 
-export function logMessage(s, client, channel, text) {
+/** A line in a client's loyalty-points history. */
+export function pointsLog(s, clientId, pts, kind, note, ref = null, by = null) {
+  if (!pts) return;
+  (s.loyaltyLog ||= []).unshift({ id: uid('lp'), clientId, ts: nowTs(), pts, kind, note: String(note || '').slice(0, 120), ref, by });
+  if (s.loyaltyLog.length > 5000) s.loyaltyLog.length = 5000;
+}
+
+/** WhatsApp entries are notes unless `opened` is set: nothing is sent by itself. */
+export function logMessage(s, client, channel, text, extra = {}) {
   if (!client) return;
-  (s.messageLog ||= []).unshift({ id: uid('ml'), clientId: client.id, channel, text, ts: nowTs(), dir: 'out' });
+  (s.messageLog ||= []).unshift({ id: uid('ml'), clientId: client.id, channel, text, ts: nowTs(), dir: 'out', ...extra });
   if (s.messageLog.length > 2000) s.messageLog.length = 2000;
 }
 
@@ -54,9 +69,9 @@ export function createBooking(s, h, p) {
   };
   s.bookings.push(b);
   logMessage(s, client, 'whatsapp', pending
-    ? `Payment link ${naira(b.deposit)} for ${svc.name} ${fmtTime(b.start)} — slot held ${s.settings.holdMins} min`
+    ? `Deposit of ${naira(b.deposit)} due for ${svc.name} ${fmtTime(b.start)} — slot held ${s.settings.holdMins} min`
     : `Booking confirmed: ${svc.name} ${b.date} ${fmtTime(b.start)} with ${first(staffName(s, b.staffId))}`);
-  if (!client.intake) logMessage(s, client, 'whatsapp', 'Intake form link sent');
+  if (!client.intake) logMessage(s, client, 'whatsapp', 'Health form still to fill in');
   h.audit('booking.create', `${b.ref} · ${client.name}`, '—', `${svc.name} ${b.date} ${fmtTime(b.start)}`);
   return { booking: b, warnings: v.warnings, mustPrepay };
 }
@@ -89,6 +104,10 @@ export function setBookingStatus(s, h, id, status, opts = {}) {
   if (!b) return fail('Booking not found.');
   const before = b.status;
   if (!TRANSITIONS[before]?.includes(status)) return fail(`Can’t change ${before.replace('_', ' ')} to ${status.replace('_', ' ')}.`);
+  if (status === 'in_treatment') {
+    const form = consentFormFor(byId(s.services, b.serviceId));
+    if (form && !validConsent(s, b.clientId, form, h.now.today)) return fail(`Record the client’s signed ${CONSENT_FORMS[form].toLowerCase()} before starting this treatment.`);
+  }
   b.status = status;
   const room = byId(s.rooms, b.roomId);
   const client = byId(s.clients, b.clientId);
@@ -121,8 +140,8 @@ export function setBookingStatus(s, h, id, status, opts = {}) {
     const hoursBefore = (new Date(`${b.date}T00:00:00`).getTime() + b.start * 60000 - nowTs()) / 3600000;
     b.depositOutcome = b.depositPaid ? (hoursBefore > s.settings.freeCancelHours ? (opts.refundChoice === 'refunded' ? 'refunded' : 'credit') : 'forfeited') : null;
     b.holdUntil = null;
-    const w = s.waitlist.find((x) => x.status === 'waiting' && x.date === b.date && byId(s.services, x.serviceId)?.skill === svc.skill);
-    if (w) { w.status = 'notified'; out.waitlisted = byId(s.clients, w.clientId)?.name; logMessage(s, byId(s.clients, w.clientId), 'whatsapp', `A ${svc.category.toLowerCase()} slot opened on ${b.date} at ${fmtTime(b.start)} — reply to book`); }
+    const w = s.waitlist.find((x) => x.status === 'waiting' && !x.slotOpen && x.date === b.date && byId(s.services, x.serviceId)?.skill === svc.skill);
+    if (w) { w.slotOpen = b.start; out.waitlisted = byId(s.clients, w.clientId)?.name; out.waitlistedId = w.clientId; logMessage(s, byId(s.clients, w.clientId), 'whatsapp', `A ${svc.category.toLowerCase()} slot opened on ${b.date} at ${fmtTime(b.start)} — reply to book`); }
     if (!opts.system) logMessage(s, client, 'whatsapp', `Booking ${b.ref} cancelled${b.depositOutcome ? ` · deposit ${b.depositOutcome}` : ''}`);
   }
   h.audit(`booking.${status}`, `${b.ref} · ${client?.name}`, before, status + (opts.reason ? ` (${opts.reason})` : ''));
@@ -214,8 +233,8 @@ export function checkout(s, h, a) {
   const rec = {
     id: uid('sa'), receipt: `RC-${Math.max(20500, ...s.sales.map((x) => Number(x.receipt.slice(3)) || 0)) + 1}`,
     date: h.now.today, ts: nowTs(), cashierId: h.user.id, channel: 'desk', refunded: 0, rebooked: false,
-    clientId: client?.id ?? null, ownerId: client?.ownerId ?? null,
-    sellerId: byId(s.staff, a.sellerId)?.role === 'sales' ? a.sellerId : h.user.role === 'sales' ? h.user.id : client?.ownerId ?? null,
+    clientId: client?.id ?? null, ownerId: activeOwner(s, client)?.id ?? null,
+    sellerId: isSeller(byId(s.staff, a.sellerId)) ? a.sellerId : h.user.role === 'sales' ? h.user.id : activeOwner(s, client)?.id ?? null,
     items: bill.lines, subtotal: bill.subtotal, discount: bill.discount, discountPct: bill.discountPct, promo: bill.promo?.code ?? null,
     discountApprovedBy: h.approvedBy ?? null, vat: bill.vat, tip: bill.tip, tipStaffId: bill.lines.find((l) => l.staffId)?.staffId ?? null, total: bill.total,
     payments: [...(bill.deposit ? [{ method: 'online', amount: bill.deposit }] : []), ...paid.filter((p) => p.amount > 0)],
@@ -234,18 +253,37 @@ export function checkout(s, h, a) {
   }
   for (const p of paid) {
     if (p.method === 'giftcard') { const g = s.giftCards.find((x) => x.code === p.ref.toUpperCase()); g.balance -= p.amount; if (g.balance === 0) g.status = 'redeemed'; }
-    if (p.method === 'points') client.loyaltyPoints -= Math.ceil(p.amount / s.settings.pointValue);
+    if (p.method === 'points') {
+      const used = Math.ceil(p.amount / s.settings.pointValue);
+      client.loyaltyPoints -= used;
+      pointsLog(s, client.id, -used, 'redeem', `Paid ${naira(p.amount)} with points`, rec.receipt, h.user.id);
+    }
     if (p.method === 'package' || p.method === 'membership') byId(s.credits, p.ref).creditsLeft -= 1;
   }
   const giftCodes = [];
   bill.lines.filter((l) => l.kind === 'giftcard').forEach((l) => {
     let code;
-    do code = `RJV-${Math.random().toString(36).slice(2, 6).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`; while (s.giftCards.some((g) => g.code === code));
+    do code = `RJV-${randomCode(4)}-${randomCode(4)}`; while (s.giftCards.some((g) => g.code === code));
     s.giftCards.unshift({ id: uid('gc'), code, value: l.price, balance: l.price, buyer: client?.name ?? 'Walk-in', recipient: l.recipient || '—', issuedAt: h.now.today, expiresAt: addDays(h.now.today, s.settings.giftCardMonths * 30), channel: 'desk', status: 'active' });
     giftCodes.push(code);
   });
   if (bill.promo) bill.promo.uses += 1;
-  if (client) client.loyaltyPoints += Math.floor(((rec.total - rec.tip) / 1000) * s.settings.pointsPerThousand);
+  if (client) {
+    // Points on every naira in any branch, multiplied by the client's tier, plus any bonuses.
+    const pts = pointsForSale(s, client, rec, h.now.today);
+    const bonus = pts.bonuses.reduce((t, b) => t + b.pts, 0);
+    client.loyaltyPoints += pts.earned + bonus;
+    rec.loyalty = { earned: pts.earned, base: pts.base, tier: pts.tier, mult: pts.mult, bonuses: pts.bonuses };
+    pointsLog(s, client.id, pts.earned, 'earn', `${rec.receipt}${pts.mult > 1 ? ` · ${TIERS[pts.tier].label} ×${pts.mult}` : ''}`, rec.receipt, h.user.id);
+    for (const b of pts.bonuses) pointsLog(s, client.id, b.pts, b.kind, b.label, rec.receipt, h.user.id);
+    if (pts.referrer) {
+      const r = byId(s.clients, pts.referrer.id);
+      r.loyaltyPoints += pts.referrer.pts;
+      client.referralRewarded = true;
+      rec.loyalty.referrer = { id: r.id, name: r.name, pts: pts.referrer.pts };
+      pointsLog(s, r.id, pts.referrer.pts, 'referral', `Referral bonus · ${client.name}'s first visit`, rec.receipt, h.user.id);
+    }
+  }
   s.sales.push(rec);
   if (client) logMessage(s, client, 'whatsapp', `Receipt ${rec.receipt} · ${naira(rec.total)}`);
   if (rec.discountApprovedBy) h.audit('discount.approve', rec.receipt, '—', `${rec.discountPct}% by ${staffName(s, rec.discountApprovedBy)}`);
@@ -272,6 +310,49 @@ function draftPO(s, h, supplierId, items) {
   s.purchaseOrders.unshift(po);
   h.audit('po.create', po.number, '—', `${items.length} lines`);
   return po;
+}
+
+/* ====================================================================
+   Follow-ups: queue today's thank-yous, reminders, birthday treats and win-backs.
+   The server delivers the queue (server/messaging.js); this only decides what goes out.
+   ==================================================================== */
+export function queueFollowUps(s, h, today) {
+  const plan = planFollowUps(s, today);
+  let queued = 0;
+  let skipped = 0;
+  s.outbox ||= [];
+  for (const f of plan) {
+    const client = byId(s.clients, f.clientId);
+    if (!client) continue;
+    if (f.kind === 'r24') { const b = byId(s.bookings, f.bookingId); if (b) b.reminderSent = today; }
+    else client.followups = { ...(client.followups || {}), [f.kind]: f.anchor };
+    const chans = channelsFor(client);
+    if (!chans.length) { skipped += 1; continue; }
+    const msg = followUpMessage(s, f.kind, client, f.ctx);
+    for (const ch of chans) {
+      s.outbox.unshift({ id: uid('ob'), clientId: client.id, kind: f.kind, channel: ch.channel, to: ch.to, subject: msg.subject, text: msg.text, status: 'queued', date: today, createdAt: nowTs(), bookingId: f.bookingId ?? null, attempts: 0 });
+      queued += 1;
+    }
+  }
+  if (s.outbox.length > 5000) s.outbox.length = 5000;
+  s.followupsRunFor = today;
+  if (queued || skipped) h.audit('followups.run', `Follow-ups ${today}`, '—', `${queued} message${queued === 1 ? '' : 's'} queued${skipped ? ` · ${skipped} client${skipped === 1 ? '' : 's'} without SMS or email consent` : ''}`);
+  return { queued, skipped, planned: plan.length };
+}
+
+/** Treatment records: managers, or clinical staff for clients booked with them. */
+export function clinicalError(s, u, clientId) {
+  if (isManager(u)) return null;
+  if (u.role !== 'therapist' || !(u.skills || []).some((k) => CLINICAL_SKILLS.includes(k))) return 'Only the clinical team and managers keep treatment records.';
+  if (clientId && !s.bookings.some((b) => b.clientId === clientId && b.staffId === u.id)) return 'You can only add records for clients booked with you.';
+  return null;
+}
+const seatStatuses = ['active', 'paused', 'graduated'];
+function intakeSeatsError(s, course, intakeId, studentId) {
+  const it = (course.intakes || []).find((x) => x.id === intakeId);
+  if (!it) return 'Choose an intake for this course.';
+  const taken = (s.students || []).filter((x) => x.id !== studentId && x.intakeId === it.id && seatStatuses.includes(x.status)).length;
+  return taken >= it.capacity ? `The ${it.start} intake is full (${it.capacity} seats).` : null;
 }
 
 /* ====================================================================
@@ -308,6 +389,7 @@ export function campaignAudience(s, segment, channel, today) {
   if (!seg) return [];
   return s.clients.filter((c) => c.marketing?.[key] && seg[1](c, lastVisit(s, c.id), today));
 }
+
 
 /* ---- Tasks ---- */
 const TASK_LOG_MAX = 120;
@@ -356,7 +438,6 @@ function finishTask(s, h, t) {
   }
   return null;
 }
-
 
 /* ====================================================================
    The registry
@@ -427,13 +508,25 @@ export const ACTIONS = {
       return {};
     },
   },
+  /* A WhatsApp chat was opened with this message typed. Kept on the client's history. */
+  'message.log': {
+    cap: 'clients',
+    // advisors record messages to their own clients only
+    check: (s, u, a) => (access(u.role, 'clients') === 'full' || (u.role === 'sales' && byId(s.clients, a.clientId)?.ownerId === u.id) ? null : 'You can only message clients in your own book.'),
+    run: (s, h, a) => {
+      const c = byId(s.clients, a.clientId);
+      const text = str(a.text, 1000);
+      if (!c || !text) return fail('Nothing to record.');
+      logMessage(s, c, 'whatsapp', text, { opened: true, by: h.user.id, bookingId: byId(s.bookings, a.bookingId)?.id ?? null, campaignId: byId(s.campaigns || [], a.campaignId)?.id ?? null });
+      return {};
+    },
+  },
   'waitlist.set': {
     cap: 'bookings',
     run: (s, h, a) => {
       const w = byId(s.waitlist, a.id);
       if (!w || !['waiting', 'notified', 'booked', 'removed'].includes(a.status)) return fail('Not found.');
       w.status = a.status;
-      if (a.status === 'notified') logMessage(s, byId(s.clients, w.clientId), 'whatsapp', 'A slot is available — reply to book');
       return {};
     },
   },
@@ -460,6 +553,12 @@ export const ACTIONS = {
       sale.refunded = (sale.refunded || 0) + amount;
       sale.refundReason = str(a.reason, 80);
       (sale.refunds ||= []).push({ amount, date: h.now.today, by: h.user.id }); // commission is clawed back in this month
+      const client = byId(s.clients, sale.clientId);
+      if (client) {
+        const earned = sale.loyalty?.earned ?? Math.floor(((sale.total - (sale.tip || 0)) / 1000) * s.settings.pointsPerThousand);
+        const back = Math.min(client.loyaltyPoints, Math.floor((earned * amount) / Math.max(1, sale.total - (sale.tip || 0))));
+        if (back > 0) { client.loyaltyPoints -= back; pointsLog(s, client.id, -back, 'refund', `Refund on ${sale.receipt}`, sale.receipt, h.user.id); }
+      }
       h.audit('sale.refund', sale.receipt, naira(sale.total), `Refunded ${naira(amount)} · ${sale.refundReason}${h.approvedBy ? ` · approved by ${staffName(s, h.approvedBy)}` : ''}`);
       return {};
     },
@@ -484,7 +583,7 @@ export const ACTIONS = {
 
   /* ---- Clients ---- */
   'client.save': {
-    cap: 'clients', edit: true,
+    cap: 'clients', // advisors (own) add clients and edit their own book; the check is in run
     run: (s, h, a) => {
       const f = a.fields || {};
       const name = str(f.name, 80);
@@ -497,14 +596,22 @@ export const ACTIONS = {
       if (dupe) return fail(`${dupe.name} already has this phone number or email${dupe.ownerId ? ` (client of ${staffName(s, dupe.ownerId)})` : ''}.`);
       let c = a.id ? byId(s.clients, a.id) : null;
       if (a.id && !c) return fail('Client not found.');
-      if (!c) { c = { id: uid('cl'), createdAt: h.now.today, source: str(f.source || 'Front desk', 30), tags: [], loyaltyPoints: 0, noShows: 0, intake: null, preferences: {}, marketing: {}, conditions: [], allergies: [], notes: '' }; s.clients.push(c); c.ownerId = h.user.role === 'sales' ? h.user.id : null; if (c.ownerId) (s.ownershipLog ||= []).unshift({ id: uid('ow'), clientId: c.id, from: null, to: c.ownerId, reason: 'Registered the client', by: h.user.id, ts: nowTs() }); }
+      if (access(h.user.role, 'clients') === 'own' && (h.user.role !== 'sales' || (c && c.ownerId !== h.user.id))) return fail('You can only edit clients in your own book.');
+      if (!c) { c = { id: uid('cl'), createdAt: h.now.today, source: str(f.source || 'Front desk', 30), tags: [], loyaltyPoints: 0, noShows: 0, intake: null, preferences: {}, marketing: {}, conditions: [], allergies: [], notes: '' }; s.clients.push(c); giveAdvisor(s, h, c, h.user.role === 'sales' ? h.user.id : can(h.user.role, 'ownership') ? f.ownerId : null, h.user.role === 'sales' ? 'Registered the client' : 'Chosen when the client was added'); }
       const list = (v) => (Array.isArray(v) ? v : String(v || '').split(',')).map((x) => str(x, 60)).filter(Boolean);
       Object.assign(c, { name, phone: str(f.phone, 30), email, gender: str(f.gender, 10), birthday: /^\d{2}-\d{2}$/.test(f.birthday || '') ? f.birthday : '', notes: str(f.notes, 500) });
-      if (f.allergies !== undefined) c.allergies = list(f.allergies);
-      if (f.conditions !== undefined) c.conditions = list(f.conditions).map((x) => x.toLowerCase());
+      const health = can(h.user.role, 'health'); // someone who can’t see health details can’t blank them either
+      if (health && f.allergies !== undefined) c.allergies = list(f.allergies);
+      if (health && f.conditions !== undefined) c.conditions = list(f.conditions).map((x) => x.toLowerCase());
       if (f.preferences) c.preferences = { ...c.preferences, ...f.preferences, therapistId: f.preferences.therapistId && byId(s.staff, f.preferences.therapistId) ? f.preferences.therapistId : null };
       if (f.marketing) c.marketing = { whatsapp: !!f.marketing.whatsapp, sms: !!f.marketing.sms, email: !!f.marketing.email };
       if (f.vip !== undefined) { c.tags = c.tags.filter((t) => t !== 'VIP'); if (f.vip) c.tags.unshift('VIP'); }
+      if (f.referredBy !== undefined && !c.referralRewarded) {
+        const ref = f.referredBy ? byId(s.clients, f.referredBy) : null;
+        if (f.referredBy && (!ref || ref.id === c.id)) return fail('Choose who referred this client.');
+        if (ref?.referredBy === c.id) return fail(`${ref.name} was referred by this client.`);
+        c.referredBy = ref?.id ?? null;
+      }
       h.audit(a.id ? 'client.update' : 'client.create', c.name);
       return { client: c };
     },
@@ -624,9 +731,8 @@ export const ACTIONS = {
       const f = a.fields || {};
       const name = str(f.name, 80);
       const email = str(f.email, 120).toLowerCase();
-      const ROLES = ['owner', 'manager', 'frontdesk', 'therapist', 'attendant', 'inventory', 'accountant'];
       if (!name || !/^\S+@\S+\.\S+$/.test(email)) return fail('Enter a name and a valid email.');
-      if (!ROLES.includes(f.role)) return fail('Choose a role.');
+      if (!Object.hasOwn(ROLES, f.role)) return fail('Choose a role.');
       if (s.staff.some((x) => x.id !== a.id && x.email.toLowerCase() === email)) return fail('Another user already has this email.');
       let st = a.id ? byId(s.staff, a.id) : null;
       if (a.id && !st) return fail('User not found.');
@@ -638,17 +744,20 @@ export const ACTIONS = {
         st = { id: uid('st'), joined: h.now.today, certifications: [], commissionPlan: null, pattern: { tmpl: 'mid', start: 600, end: 1140, off: [0] } };
         s.staff.push(st);
       }
+      const sold = isSeller(st);
       Object.assign(st, {
         name, email, role: f.role, title: str(f.title, 60) || f.role, phone: str(f.phone, 30), active: f.active !== false,
-        skills: f.role === 'therapist' ? (Array.isArray(f.skills) ? f.skills : []).filter((k) => ['massage', 'prenatal', 'facial', 'body', 'nails', 'waxing', 'mens'].includes(k)) : [],
+        skills: f.role === 'therapist' ? (Array.isArray(f.skills) ? f.skills : []).filter((k) => ['massage', 'prenatal', 'facial', 'body', 'nails', 'waxing', 'mens', 'iv', 'derma', 'dental'].includes(k)) : [],
         level: f.role === 'therapist' ? (f.level === 'Senior' ? 'Senior' : 'Junior') : undefined,
       });
       if (f.role === 'therapist' && !st.commissionPlan) st.commissionPlan = 'standard';
+      st.hr ||= hrRecord(s, st, h.now.today);
+      const released = sold && !isSeller(st) ? releaseBook(s, h, st) : 0;
       if (f.password) { st.passwordHash = h.hashSecret(String(f.password)); if (st.id !== h.user.id) h.revokeSessions?.(st.id); }
       if (f.pin) st.pinHash = h.hashSecret(String(f.pin));
       if (!st.active) h.revokeSessions?.(st.id);
       h.audit(a.id ? 'user.update' : 'user.create', `${name} (${f.role})`, '—', `${st.active ? 'active' : 'disabled'}${f.password ? ' · password set' : ''}${f.pin ? ' · PIN set' : ''}`);
-      return { staffId: st.id };
+      return { staffId: st.id, released };
     },
   },
 
@@ -659,9 +768,8 @@ export const ACTIONS = {
       const r = byId(s.accessRequests || [], a.id);
       if (!r || r.status !== 'pending') return fail('This request was already handled.');
       if (r.kind === 'signup') {
-        const ROLES = ['manager', 'frontdesk', 'therapist', 'attendant', 'inventory', 'accountant'];
         const role = a.role ?? r.role;
-        if (!ROLES.includes(role)) return fail('Choose a role. Owner access can only be given from Users.');
+        if (!REQUEST_ROLES.includes(role)) return fail('Choose a role. Owner access can only be given from Users.');
         if (s.staff.some((x) => x.email.toLowerCase() === r.email)) return fail('Someone already signs in with this email.');
         if (!r.passwordHash) return fail('This request has no password. Ask them to request access again.');
         s.staff.push({
@@ -670,6 +778,8 @@ export const ACTIONS = {
           level: role === 'therapist' ? 'Junior' : undefined, pattern: { tmpl: 'mid', start: 600, end: 1140, off: [0] },
           passwordHash: r.passwordHash,
         });
+        const st = s.staff[s.staff.length - 1];
+        st.hr = hrRecord(s, st, h.now.today);
         h.audit('access.approve', `${r.name} (${role})`, r.role, role);
       } else {
         const st = byId(s.staff, r.staffId);
@@ -715,6 +825,7 @@ export const ACTIONS = {
       } else if (sv.price !== price) h.audit('price.change', `${sv.name} ${sv.duration}`, naira(sv.price), naira(price));
       Object.assign(sv, { price, duration, buffer, online: f.online !== false, deposit: f.deposit === 'online' ? 'online' : 'none', description: str(f.description, 1000) });
       if (f.contraindications !== undefined) sv.contraindications = String(f.contraindications).split(',').map((x) => str(x, 40).toLowerCase()).filter(Boolean);
+      if (Array.isArray(f.equipment)) sv.equipment = [...new Set(f.equipment)].filter((id) => byId(s.equipment || [], id));
       return { serviceId: sv.id };
     },
   },
@@ -943,6 +1054,7 @@ export const ACTIONS = {
       p.formula = str(a.formula, 400);
       const size = Math.round(Number(a.batchSize));
       if (size > 0 && size <= 5000) p.batchSize = size;
+      if (Array.isArray(a.concerns)) p.concerns = [...new Set(a.concerns)].filter((c) => CONCERNS.includes(c));
       h.audit('product.formula', p.name);
       return {};
     },
@@ -976,8 +1088,16 @@ export const ACTIONS = {
       s.students ||= [];
       let st = a.id ? byId(s.students, a.id) : null;
       if (!st) { st = { id: uid('stu'), payments: [], attendance: [], createdAt: h.now.today, fee: course.fee }; s.students.unshift(st); h.audit('student.create', name, '—', course.name); }
+      const intakeId = f.intakeId ? str(f.intakeId, 40) : null;
+      if (intakeId) {
+        const err = (course.intakes || []).some((x) => x.id === intakeId) ? (seatStatuses.includes(status) ? intakeSeatsError(s, course, intakeId, st.id) : null) : 'Choose an intake for this course.';
+        if (err) return fail(err); // abort: nothing above is saved
+      }
       if (st.courseId && st.courseId !== f.courseId && !st.payments.length) st.fee = course.fee;
-      Object.assign(st, { name, phone: str(f.phone, 30), email: str(f.email, 80).toLowerCase(), courseId: course.id, status, notes: str(f.notes, 500) });
+      const intakeChanged = (st.intakeId ?? null) !== intakeId;
+      Object.assign(st, { name, phone: str(f.phone, 30), email: str(f.email, 80).toLowerCase(), courseId: course.id, status, notes: str(f.notes, 500), intakeId });
+      const intake = (course.intakes || []).find((x) => x.id === intakeId);
+      if (status === 'active' && intake && (intakeChanged || !st.startedAt) && !(st.attendance || []).length) st.startedAt = intake.start;
       if (status === 'active' && !st.startedAt) st.startedAt = isDate(f.startedAt) ? f.startedAt : h.now.today;
       return { id: st.id };
     },
@@ -989,6 +1109,13 @@ export const ACTIONS = {
       const to = a.status;
       if (!st || !['enquiry', 'active', 'paused', 'graduated', 'withdrawn'].includes(to)) return fail('Student not found.');
       if (to === 'graduated' && st.fee - sum0(st.payments) > 0 && !isManager(h.user)) return fail('Fees are still owed. A manager can graduate a student with a balance.');
+      if (to === 'active' && st.intakeId && !seatStatuses.includes(st.status)) {
+        const course = byId(s.courses || [], st.courseId);
+        const err = course && intakeSeatsError(s, course, st.intakeId, st.id);
+        if (err) return fail(err);
+        const it = course?.intakes?.find((x) => x.id === st.intakeId);
+        if (it && !st.startedAt) st.startedAt = it.start;
+      }
       const before = st.status;
       st.status = to;
       if (to === 'active' && !st.startedAt) st.startedAt = h.now.today;
@@ -1102,12 +1229,331 @@ export const ACTIONS = {
         for (const p of b.planned) {
           const id = `sv_dental_${p.id}`;
           if (s.services.some((x) => x.id === id)) continue;
-          s.services.push({ id, branchId: b.id, name: p.name, category: 'Dental', duration: p.duration, price: p.price, buffer: 15, skill: 'dental', roomTypes: ['dental'], online: false, deposit: 'none', contraindications: [], description: '', recipe: [] });
+          s.services.push({ id, branchId: b.id, name: p.name, category: 'Dental', duration: p.duration, price: p.price, buffer: 15, skill: 'dental', roomTypes: ['dental'], online: false, deposit: 'none', contraindications: [], description: '', recipe: [], equipment: byId(s.equipment || [], 'eq_dental_chair') ? ['eq_dental_chair'] : [] });
         }
+        // The hired dentist gets a staff account so appointments can be booked from day one.
+        const rec = s.recruits.find((r) => r.stage === 'hired' && /dentist/i.test(r.role || ''));
+        let st = s.staff.find((x) => x.recruitId === rec.id || (rec.email && x.email.toLowerCase() === rec.email));
+        if (!st) {
+          const base = rec.email || `${rec.name.split(' ')[0].toLowerCase().replace(/[^a-z]/g, '') || 'dentist'}.dental@esbbrand.ng`;
+          let email = base;
+          for (let n = 2; s.staff.some((x) => x.email.toLowerCase() === email); n++) email = base.replace('@', `${n}@`);
+          st = {
+            id: uid('st'), recruitId: rec.id, name: rec.name, role: 'therapist', title: 'Dentist', level: 'Senior', gender: '', skills: ['dental'], active: true,
+            phone: rec.phone || '', email, certifications: rec.licence ? [{ name: `Dental licence ${rec.licence}`, expires: null }] : [], joined: h.now.today,
+            commissionPlan: 'standard', pattern: { tmpl: 'early', start: 540, end: 1020, off: [0] },
+          };
+          if (h.hashSecret) st.passwordHash = h.hashSecret(`${uid('pw')}${Math.random()}`);
+          st.hr = hrRecord(s, st, h.now.today);
+          s.staff.push(st);
+          h.audit('user.create', `${st.name} (Dentist)`, '—', 'Created on opening · set a password in Users & roles');
+        } else if (!st.skills.includes('dental')) st.skills = [...st.skills, 'dental'];
       }
       b.status = 'open';
       b.openedAt = h.now.today;
       h.audit('branch.open', b.name, 'setting up', 'open');
+      return {};
+    },
+  },
+
+  /* ---- CRM: follow-ups, call list, loyalty ---- */
+  'followups.run': { cap: 'marketing', edit: true, run: (s, h) => queueFollowUps(s, h, h.now.today) },
+  'outbox.retry': {
+    cap: 'marketing', edit: true,
+    run: (s, h, a) => {
+      const ids = new Set(Array.isArray(a.ids) ? a.ids : [a.id]);
+      let n = 0;
+      for (const m of s.outbox || []) if (ids.has(m.id) && m.status === 'failed') { m.status = 'queued'; m.error = null; n += 1; }
+      return n ? { retried: n } : fail('Nothing to retry.');
+    },
+  },
+  'outbox.cancel': {
+    cap: 'marketing', edit: true,
+    run: (s, h, a) => { const m = byId(s.outbox || [], a.id); if (!m || m.status !== 'queued') return fail('Only queued messages can be cancelled.'); m.status = 'cancelled'; m.by = h.user.id; return {}; },
+  },
+  'call.log': {
+    cap: 'clients', edit: true,
+    run: (s, h, a) => {
+      const c = byId(s.clients, a.clientId);
+      if (!c) return fail('Client not found.');
+      if (!CALL_OUTCOMES[a.outcome]) return fail('Choose how the call went.');
+      const today = h.now.today;
+      const callBackOn = a.outcome === 'call_back' ? (isDate(a.callBackOn) && a.callBackOn > today ? a.callBackOn : addDays(today, 3)) : null;
+      const note = str(a.note, 200);
+      (s.calls ||= []).unshift({ id: uid('call'), clientId: c.id, date: today, ts: nowTs(), by: h.user.id, outcome: a.outcome, note, callBackOn });
+      if (s.calls.length > 5000) s.calls.length = 5000;
+      (s.messageLog ||= []).unshift({ id: uid('ml'), clientId: c.id, channel: 'call', text: `Phone call · ${CALL_OUTCOMES[a.outcome].label}${note ? ` · ${note}` : ''}${callBackOn ? ` · call back ${callBackOn}` : ''}`, ts: nowTs(), dir: 'out' });
+      if (a.outcome === 'wrong_number') h.audit('client.wrongNumber', c.name, c.phone, 'reported wrong');
+      return { callBackOn };
+    },
+  },
+  'loyalty.adjust': {
+    cap: 'approve',
+    run: (s, h, a) => {
+      const c = byId(s.clients, a.clientId);
+      const pts = Math.round(Number(a.pts));
+      const reason = str(a.reason, 100);
+      if (!c) return fail('Client not found.');
+      if (!pts || Math.abs(pts) > 100000) return fail('Enter the points to add or remove.');
+      if (!reason) return fail('Give a reason.');
+      if (c.loyaltyPoints + pts < 0) return fail(`${c.name.split(' ')[0]} only has ${c.loyaltyPoints} points.`);
+      const before = c.loyaltyPoints;
+      c.loyaltyPoints += pts;
+      pointsLog(s, c.id, pts, 'adjust', reason, null, h.user.id);
+      h.audit('loyalty.adjust', c.name, `${before} pts`, `${c.loyaltyPoints} pts · ${reason}`);
+      return { points: c.loyaltyPoints };
+    },
+  },
+
+  /* ---- Clinical records: consent forms and treatment notes (Derma, Dental) ---- */
+  'consent.record': {
+    cap: null,
+    check: (s, u, a) => (u.role === 'frontdesk' ? null : clinicalError(s, u, a.clientId)),
+    run: (s, h, a) => {
+      const c = byId(s.clients, a.clientId);
+      if (!c) return fail('Choose the client.');
+      if (!CONSENT_FORMS[a.form]) return fail('Choose the consent form.');
+      const signedAt = isDate(a.signedAt) ? a.signedAt : h.now.today;
+      if (signedAt > h.now.today) return fail('The signing date can’t be in the future.');
+      if (signedAt < addDays(h.now.today, -365)) return fail('That form is over a year old. Ask the client to sign a new one.');
+      const rec = { id: uid('cs'), clientId: c.id, form: a.form, signedAt, expiresAt: addDays(signedAt, 365), method: a.method === 'tablet' ? 'tablet' : 'paper', notes: str(a.notes, 300), by: h.user.id, ts: nowTs(), revokedAt: null };
+      (s.consents ||= []).unshift(rec);
+      h.audit('consent.record', c.name, '—', `${CONSENT_FORMS[a.form]} · valid to ${rec.expiresAt}`);
+      return { id: rec.id };
+    },
+  },
+  'consent.revoke': {
+    cap: null,
+    check: (s, u, a) => clinicalError(s, u, byId(s.consents || [], a.id)?.clientId),
+    run: (s, h, a) => {
+      const rec = byId(s.consents || [], a.id);
+      if (!rec || rec.revokedAt) return fail('Consent not found.');
+      rec.revokedAt = h.now.today; rec.revokedBy = h.user.id; rec.revokeReason = str(a.reason, 200);
+      h.audit('consent.revoke', byId(s.clients, rec.clientId)?.name, CONSENT_FORMS[rec.form], 'withdrawn');
+      return {};
+    },
+  },
+  /* The client's medical and skin form, filled in with them and signed. Valid for a year. */
+  'client.intake': {
+    cap: null,
+    check: (s, u, a) => clinicalError(s, u, a.clientId),
+    run: (s, h, a) => {
+      const c = byId(s.clients, a.clientId);
+      if (!c) return fail('Client not found.');
+      const f = a.fields || {};
+      if (!f.signed) return fail('The client must confirm and sign the form.');
+      const list = (v) => [...new Set((Array.isArray(v) ? v : String(v || '').split(',')).map((x) => str(x, 60)).filter(Boolean))].slice(0, 30);
+      c.conditions = list(f.conditions).map((x) => x.toLowerCase());
+      c.allergies = list(f.allergies);
+      c.skinProfile = {
+        type: ['I', 'II', 'III', 'IV', 'V', 'VI'].includes(f.type) ? f.type : null, concerns: str(f.concerns, 300), medications: str(f.medications, 300),
+        products: str(f.products, 300), history: str(f.history, 500), by: h.user.id, updatedAt: nowTs(),
+      };
+      c.intake = { signedAt: h.now.today, expiresAt: addDays(h.now.today, 365) };
+      h.audit('client.intake', c.name, '—', `signed · valid until ${c.intake.expiresAt}`);
+      return {};
+    },
+  },
+  'treatment.save': {
+    cap: null,
+    check: (s, u, a) => clinicalError(s, u, a.id ? byId(s.treatmentRecords || [], a.id)?.clientId : a.fields?.clientId),
+    run: (s, h, a) => {
+      const f = a.fields || {};
+      let rec = a.id ? byId(s.treatmentRecords || [], a.id) : null;
+      if (a.id && !rec) return fail('Record not found.');
+      if (rec && rec.by !== h.user.id && !isManager(h.user)) return fail('Only the author or a manager can change this record.');
+      const c = byId(s.clients, rec ? rec.clientId : f.clientId);
+      if (!c) return fail('Choose the client.');
+      if (!PROGRAMMES[f.programme]) return fail('Choose the programme.');
+      const date = isDate(f.date) ? f.date : h.now.today;
+      if (date > h.now.today) return fail('The treatment date can’t be in the future.');
+      const note = str(f.note, 2000);
+      if (!note) return fail('Write a progress note.');
+      const numIn = (v, lo, hi, label) => { if (v === '' || v == null) return { v: null }; const x = Number(v); return x >= lo && x <= hi ? { v: Math.round(x * 10) / 10 } : { err: `${label} must be between ${lo} and ${hi}.` }; };
+      const w = numIn(f.weightKg, 20, 400, 'Weight');
+      const wc = numIn(f.waistCm, 30, 300, 'Waist');
+      if (w.err || wc.err) return fail(w.err || wc.err);
+      const followUpOn = isDate(f.followUpOn) ? f.followUpOn : null;
+      if (followUpOn && followUpOn < date) return fail('The follow-up must be after the treatment.');
+      const svc = f.serviceId ? byId(s.services, f.serviceId) : null;
+      const bk = f.bookingId ? byId(s.bookings, f.bookingId) : null;
+      // Tie the note to the approved protocol in force, and record which safety checks were done.
+      const older = rec && !rec.procedureId && rec.serviceId === svc?.id; // written before notes were tied to protocols
+      const proc = svc && !older ? (s.procedures || []).find((p) => p.serviceId === svc.id && p.status === 'active') : null;
+      const sameProc = rec && proc && rec.procedureId === proc.id && rec.serviceId === svc.id;
+      const list = sameProc && rec.checklist ? rec.checklist.map((x) => x.text) : proc?.checklist || []; // an old note keeps the list it was signed against
+      const ticked = new Set(Array.isArray(f.checks) ? f.checks : []);
+      const checklist = proc ? list.map((text) => ({ text, done: ticked.has(text) })) : [];
+      const missed = checklist.filter((x) => !x.done).length;
+      const exception = str(f.exception, 300);
+      if (missed && !exception) return fail(`${missed} protocol check${missed > 1 ? 's are' : ' is'} not ticked. Tick ${missed > 1 ? 'them' : 'it'}, or say why ${missed > 1 ? 'they were' : 'it was'} not done.`);
+      const plan = f.planId ? byId(s.treatmentPlans || [], f.planId) : null;
+      if (f.planId && (!plan || plan.clientId !== c.id)) return fail('That treatment plan belongs to another client.');
+      if (plan && plan.status !== 'active' && rec?.planId !== plan.id) return fail('That treatment plan is closed. Reopen it to add a session.');
+      const score = numIn(f.score, 0, 10, 'The severity score');
+      if (score.err) return fail(score.err);
+      if (!rec) { rec = { id: uid('tr'), clientId: c.id, by: h.user.id, ts: nowTs(), followUpDone: false }; (s.treatmentRecords ||= []).unshift(rec); }
+      const nextFollow = followUpOn !== rec.followUpOn;
+      Object.assign(rec, { programme: f.programme, date, serviceId: svc?.id ?? null, bookingId: bk && bk.clientId === c.id ? bk.id : null, note, weightKg: w.v, waistCm: wc.v, followUpOn, updatedAt: nowTs(),
+        procedureId: proc?.id ?? null, procedureVersion: proc ? (sameProc ? rec.procedureVersion : proc.version) : null, checklist, exception: missed ? exception : '',
+        area: str(f.area, 120), planId: plan?.id ?? null, score: score.v, used: str(f.used, 300), reaction: str(f.reaction, 300), aftercare: !!f.aftercare });
+      if (nextFollow) rec.followUpDone = false;
+      h.audit(a.id ? 'treatment.update' : 'treatment.record', `Treatment record · ${c.name}`, '—', followUpOn ? `follow-up ${followUpOn}` : '—');
+      return { id: rec.id };
+    },
+  },
+  /* A course of treatment with a goal. Notes written on it count as its sessions. */
+  'plan.save': {
+    cap: 'progress',
+    check: (s, u, a) => clinicalError(s, u, a.id ? byId(s.treatmentPlans || [], a.id)?.clientId : a.fields?.clientId),
+    run: (s, h, a) => {
+      const f = a.fields || {};
+      let p = a.id ? byId(s.treatmentPlans || [], a.id) : null;
+      if (a.id && !p) return fail('Plan not found.');
+      const c = byId(s.clients, p ? p.clientId : f.clientId);
+      const svc = byId(s.services, f.serviceId);
+      if (!c) return fail('Choose the client.');
+      if (!svc) return fail('Choose the treatment.');
+      if (!PROGRAMMES[f.programme]) return fail('Choose the programme.');
+      const goal = str(f.goal, 300);
+      if (!goal) return fail('Write the goal, so everyone knows what this plan is for.');
+      const sessions = Math.round(Number(f.sessions));
+      const intervalDays = Math.round(Number(f.intervalDays));
+      if (!(sessions >= 1 && sessions <= 60)) return fail('Sessions must be between 1 and 60.');
+      if (!(intervalDays >= 1 && intervalDays <= 365)) return fail('Days between sessions must be between 1 and 365.');
+      const blank = f.startScore === '' || f.startScore == null;
+      const start = Number(f.startScore);
+      if (!blank && !(start >= 0 && start <= 10)) return fail('The severity score is from 0 (clear) to 10 (severe).');
+      const startedOn = isDate(f.startedOn) ? f.startedOn : h.now.today;
+      if (!p) {
+        if ((s.treatmentPlans || []).some((x) => x.clientId === c.id && x.serviceId === svc.id && x.status === 'active')) return fail(`${first(c.name)} already has a plan running for ${svc.name}.`);
+        p = { id: uid('tp'), clientId: c.id, status: 'active', summary: '', closedOn: null, by: h.user.id, ts: nowTs() };
+        (s.treatmentPlans ||= []).unshift(p);
+      }
+      Object.assign(p, { serviceId: svc.id, programme: f.programme, goal, sessions, intervalDays, startScore: blank ? null : Math.round(start), startedOn });
+      h.audit(a.id ? 'plan.update' : 'plan.create', `Treatment plan · ${c.name}`, '—', `${svc.name} · ${sessions} sessions`);
+      return { id: p.id };
+    },
+  },
+  'plan.status': {
+    cap: 'progress',
+    check: (s, u, a) => clinicalError(s, u, byId(s.treatmentPlans || [], a.id)?.clientId),
+    run: (s, h, a) => {
+      const p = byId(s.treatmentPlans || [], a.id);
+      if (!p) return fail('Plan not found.');
+      if (!Object.hasOwn(PLAN_STATUS, a.status) || a.status === p.status) return fail('Nothing to change.');
+      const summary = str(a.summary, 1000);
+      if (a.status !== 'active' && !summary) return fail(a.status === 'completed' ? 'Write the result, so the next person knows how it went.' : 'Say why the plan was stopped.');
+      h.audit('plan.status', `Treatment plan · ${byId(s.clients, p.clientId)?.name}`, PLAN_STATUS[p.status], PLAN_STATUS[a.status]);
+      Object.assign(p, { status: a.status, summary: a.status === 'active' ? '' : summary, closedOn: a.status === 'active' ? null : h.now.today });
+      return {};
+    },
+  },
+
+  'treatment.followUp': {
+    cap: null,
+    check: (s, u, a) => clinicalError(s, u, byId(s.treatmentRecords || [], a.id)?.clientId),
+    run: (s, h, a) => {
+      const rec = byId(s.treatmentRecords || [], a.id);
+      if (!rec || !rec.followUpOn) return fail('No follow-up on this record.');
+      rec.followUpDone = a.done !== false; rec.followUpDoneAt = rec.followUpDone ? h.now.today : null;
+      return {};
+    },
+  },
+
+  /* ---- Equipment (checked before a slot is offered) ---- */
+  'equipment.save': {
+    cap: 'rooms', check: (s, u) => (isManager(u) ? null : 'Only managers change equipment.'),
+    run: (s, h, a) => {
+      s.equipment ||= [];
+      if (a.remove) {
+        const i = s.equipment.findIndex((e) => e.id === a.id);
+        if (i < 0) return fail('Equipment not found.');
+        const [eq] = s.equipment.splice(i, 1);
+        for (const sv of s.services) if (sv.equipment?.includes(eq.id)) sv.equipment = sv.equipment.filter((x) => x !== eq.id);
+        h.audit('equipment.remove', eq.name);
+        return {};
+      }
+      const f = a.fields || {};
+      const name = str(f.name, 80);
+      const qty = Math.round(Number(f.qty));
+      if (!name || !(qty >= 1 && qty <= 50)) return fail('Enter a name and how many you have (1–50).');
+      let eq = a.id ? byId(s.equipment, a.id) : null;
+      if (a.id && !eq) return fail('Equipment not found.');
+      if (!eq) { eq = { id: uid('eq') }; s.equipment.push(eq); h.audit('equipment.create', name, '—', `${qty}`); }
+      const status = f.status === 'out_of_order' ? 'out_of_order' : 'ok';
+      if (eq.status && eq.status !== status) h.audit('equipment.status', name, eq.status, status);
+      Object.assign(eq, { name, qty, status, branchId: byId(s.branches || [], f.branchId) ? f.branchId : eq.branchId || 'br_spa', note: str(f.note, 200) });
+      return { id: eq.id };
+    },
+  },
+
+  /* ---- Skin Institute intakes (dates and capacity) ---- */
+  'intake.save': {
+    cap: 'institute', edit: true,
+    check: (s, u) => (access(u.role, 'institute') === 'full' ? null : 'Only managers plan intakes.'),
+    run: (s, h, a) => {
+      const c = byId(s.courses || [], a.courseId);
+      if (!c) return fail('Course not found.');
+      c.intakes ||= [];
+      if (a.remove) {
+        if ((s.students || []).some((x) => x.intakeId === a.id)) return fail('Students are booked on this intake. Move them first.');
+        c.intakes = c.intakes.filter((x) => x.id !== a.id);
+        return {};
+      }
+      const capacity = Math.round(Number(a.capacity));
+      if (!isDate(a.start)) return fail('Choose the start date.');
+      if (!(capacity >= 1 && capacity <= 200)) return fail('Capacity must be 1–200 seats.');
+      let it = a.id ? c.intakes.find((x) => x.id === a.id) : null;
+      if (a.id && !it) return fail('Intake not found.');
+      const taken = it ? (s.students || []).filter((x) => x.intakeId === it.id && seatStatuses.includes(x.status)).length : 0;
+      if (capacity < taken) return fail(`${taken} students already have seats. Capacity can’t be lower.`);
+      if (!it) { it = { id: uid('in') }; c.intakes.push(it); }
+      Object.assign(it, { start: a.start, capacity });
+      c.intakes.sort((x, y) => (x.start < y.start ? -1 : 1));
+      h.audit('intake.save', c.name, '—', `${a.start} · ${capacity} seats`);
+      return { id: it.id };
+    },
+  },
+
+  /* ---- Dental Clinic: patient files and appointment requests ---- */
+  'dentalFile.save': {
+    cap: 'dentalRecords',
+    check: (s, u) => (u.role === 'therapist' && !(u.skills || []).includes('dental') ? 'Only the dental team keeps dental files.' : null),
+    run: (s, h, a) => {
+      const c = byId(s.clients, a.clientId);
+      if (!c) return fail('Choose the patient.');
+      const f = a.fields || {};
+      s.dentalFiles ||= [];
+      let file = s.dentalFiles.find((x) => x.clientId === c.id);
+      if (!file) { file = { id: uid('df'), clientId: c.id, createdAt: h.now.today, by: h.user.id }; s.dentalFiles.unshift(file); h.audit('dentalFile.create', c.name); }
+      Object.assign(file, {
+        medicalHistory: str(f.medicalHistory, 1000), medications: str(f.medications, 500), dentalHistory: str(f.dentalHistory, 1000),
+        concerns: str(f.concerns, 500), lastDentalVisit: str(f.lastDentalVisit, 40), notes: str(f.notes, 1000), updatedAt: nowTs(), updatedBy: h.user.id,
+      });
+      return { id: file.id };
+    },
+  },
+  'dentalRequest.save': {
+    cap: 'dentalRecords', edit: true,
+    run: (s, h, a) => {
+      const c = byId(s.clients, a.clientId);
+      const b = byId(s.branches || [], 'br_dental');
+      if (!c) return fail('Choose the patient.');
+      if (!b?.planned?.some((p) => p.id === a.plannedId)) return fail('Choose a treatment.');
+      if (a.preferredDate && (!isDate(a.preferredDate) || a.preferredDate < h.now.today)) return fail('The preferred date must be today or later.');
+      (s.dentalRequests ||= []).unshift({ id: uid('dr'), clientId: c.id, plannedId: a.plannedId, preferredDate: a.preferredDate || null, timeOfDay: ['morning', 'afternoon', 'evening'].includes(a.timeOfDay) ? a.timeOfDay : 'any', note: str(a.note, 300), status: 'waiting', createdAt: h.now.today, by: h.user.id, bookingId: null });
+      h.audit('dentalRequest.create', c.name);
+      return {};
+    },
+  },
+  'dentalRequest.status': {
+    cap: 'dentalRecords', edit: true,
+    run: (s, h, a) => {
+      const r = byId(s.dentalRequests || [], a.id);
+      if (!r || !['waiting', 'booked', 'cancelled'].includes(a.status)) return fail('Request not found.');
+      if (a.status === 'booked') { const bk = byId(s.bookings, a.bookingId); if (!bk || bk.clientId !== r.clientId) return fail('Book the appointment first.'); r.bookingId = bk.id; }
+      r.status = a.status;
       return {};
     },
   },
@@ -1138,10 +1584,15 @@ export const ACTIONS = {
       if (!['WhatsApp', 'SMS', 'Email'].includes(a.channel)) return fail('Choose a channel.');
       const audience = campaignAudience(s, a.segment, a.channel, h.now.today);
       if (!audience.length) return fail('No opted-in clients in this segment.');
-      (s.campaigns ||= []).unshift({ id: uid('cp'), name: str(a.name, 80), segment: a.segment, channel: a.channel, message, sent: audience.length, ts: nowTs(), by: h.user.id });
-      audience.forEach((c) => logMessage(s, c, a.channel.toLowerCase(), `Campaign: ${str(a.name, 80)}`));
+      (s.campaigns ||= []).unshift({ id: uid('cp'), name: str(a.name, 80), segment: a.segment, channel: a.channel, message, people: audience.length, to: audience.map((c) => c.id), ts: nowTs(), by: h.user.id });
+      // SMS and email go through the same queue as follow-ups. WhatsApp is sent by hand from the campaign's list.
+      if (a.channel !== 'WhatsApp') {
+        const sms = a.channel === 'SMS';
+        for (const c of audience) (s.outbox ||= []).unshift({ id: uid('ob'), clientId: c.id, kind: 'campaign', channel: sms ? 'sms' : 'email', to: sms ? c.phone : c.email, subject: str(a.name, 80), text: message, status: 'queued', date: h.now.today, createdAt: nowTs(), bookingId: null, campaignId: s.campaigns[0].id, attempts: 0 });
+        if (s.outbox.length > 5000) s.outbox.length = 5000;
+      }
       h.audit('campaign.send', str(a.name, 80), '—', `${audience.length} recipients`);
-      return { sent: audience.length };
+      return { people: audience.length, id: s.campaigns[0].id };
     },
   },
 
@@ -1355,7 +1806,14 @@ export const ACTIONS = {
   'settings.save': {
     cap: 'settings',
     run: (s, h, a) => {
-      const NUM = ['minNoticeMins', 'maxAdvanceDays', 'bufferMins', 'slotInterval', 'holdMins', 'maxTreatmentMins', 'noShowAfterMins', 'depositPct', 'freeCancelHours', 'noShowsForPrepay', 'serviceCommission', 'retailCommission', 'frontDeskDiscountLimit', 'refundWithoutManager', 'pointsPerThousand', 'pointValue', 'vatPct', 'giftCardMonths', 'packageMonths'];
+      const NUM = ['minNoticeMins', 'maxAdvanceDays', 'bufferMins', 'slotInterval', 'holdMins', 'maxTreatmentMins', 'noShowAfterMins', 'depositPct', 'freeCancelHours', 'noShowsForPrepay', 'serviceCommission', 'retailCommission', 'frontDeskDiscountLimit', 'refundWithoutManager', 'pointsPerThousand', 'pointValue', 'vatPct', 'giftCardMonths', 'packageMonths',
+        'rhythmDefaultDays', 'atRiskFactor', 'birthdayLeadDays', 'callListSize', 'callCooldownDays', 'tierGold', 'tierPlatinum', 'bonusTenthVisit', 'bonusReferral', 'bonusNewBranch'];
+      const RANGE = { rhythmDefaultDays: [7, 365], atRiskFactor: [1.2, 6], birthdayLeadDays: [0, 30], callListSize: [5, 200], callCooldownDays: [1, 90] };
+      const ch = a.changes || {};
+      for (const [k, [lo, hi]] of Object.entries(RANGE)) if (ch[k] !== undefined && !(Number(ch[k]) >= lo && Number(ch[k]) <= hi)) return fail(`${k} must be between ${lo} and ${hi}.`);
+      const gold = Number(ch.tierGold ?? s.settings.tierGold ?? 300000);
+      const plat = Number(ch.tierPlatinum ?? s.settings.tierPlatinum ?? 1000000);
+      if (!(plat > gold)) return fail('Platinum must need more spend than Gold.');
       const BOOL = ['vatEnabled', 'autoNoShow'];
       let n = 0;
       for (const [k, v] of Object.entries(a.changes || {})) {

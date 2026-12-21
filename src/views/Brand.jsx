@@ -1,6 +1,6 @@
 'use client';
 import { useMemo, useState } from 'react';
-import { ArrowUpRight, CheckCircle2, CircleDashed, GraduationCap, Receipt, Store, Wallet } from 'lucide-react';
+import { ArrowUpRight, CheckCircle2, CircleDashed, GraduationCap, Package, Receipt, Store, Wallet } from 'lucide-react';
 import { Link } from '../lib/router';
 import { useStore } from '../store/store';
 import { Locked } from '../components/ui';
@@ -36,7 +36,9 @@ export default function Brand() {
     money && { label: 'Brand sales', value: naira(total, { compact: true }), delta: change(total, prevTotal), deltaTitle: `vs the ${days} days before`, sub: RANGES[days].toLowerCase(), icon: Wallet },
     { label: 'Receipts', value: num(receipts), sub: `${RANGES[days].toLowerCase()} · all branches`, icon: Receipt },
     { label: 'Branches open', value: `${openCount} of ${branches.length}`, sub: setup.length ? `${setup.map((b) => b.short).join(', ')} opening soon` : 'every branch is trading', icon: Store },
-    { label: 'Students & stock', value: `${students} · ${lowStock}`, sub: 'active students · items to reorder', icon: GraduationCap },
+    can(role, 'institute')
+      ? { label: 'Students & stock', value: `${students} · ${lowStock}`, sub: 'active students · items to reorder', icon: GraduationCap }
+      : { label: 'Low stock', value: num(lowStock), sub: 'items to reorder, all branches', icon: Package },
   ].filter(Boolean);
 
   return (
@@ -44,7 +46,7 @@ export default function Brand() {
       <header className="cx-head">
         <div>
           <h1 className="cx-title">{BRAND_NAME}</h1>
-          <p className="cx-lede">Five branches under one brand. Here's how each one is doing.</p>
+          <p className="cx-lede">{branches.length} branches under one brand. Here's how each one is doing.</p>
         </div>
         <Pills label="Period" value={days} onChange={setDays} options={Object.entries(RANGES).map(([k, v]) => ({ value: Number(k), label: v }))} />
       </header>

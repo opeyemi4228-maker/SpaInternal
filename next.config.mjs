@@ -10,6 +10,8 @@ export default {
   devIndicators: false,
   agentRules: false,
   experimental: { agentUpgrade: false },
+  // The desktop app ships its own small server (see desktop/build.mjs).
+  ...(process.env.ESB_DESKTOP_BUILD ? { output: 'standalone', distDir: '.next-desktop' } : {}),
   turbopack: { root },
   outputFileTracingRoot: root,
   serverExternalPackages: ['postgres'],

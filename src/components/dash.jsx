@@ -67,7 +67,11 @@ export function Sparkline({ values, height = 34 }) {
 export function KpiCard({ label, sub, help, value, delta, invert, unit, deltaTitle, spark, icon: Icon, onClick }) {
   const Tag = onClick ? 'button' : 'div';
   return (
-    <Tag className={`dx-card dx-kpi ${onClick ? 'clickable' : ''}`} onClick={onClick}>
+    <Tag className={`dx-card dx-kpi ${onClick ? 'clickable' : ''}`} onClick={onClick && ((e) => {
+      const strip = e.currentTarget.parentElement;
+      onClick(e);
+      setTimeout(() => { const list = strip?.isConnected && strip.nextElementSibling; if (!list) return; list.classList.add('kpi-hit'); if (list.getBoundingClientRect().top > window.innerHeight - 120) list.scrollIntoView({ block: 'nearest' }); setTimeout(() => list.classList.remove('kpi-hit'), 700); }, 60);
+    })}>
       <div className="dx-kpi-top">
         <div className="dx-kpi-label">{label}{help && <Help text={help} />}</div>
         {Icon && <span className="dx-kpi-icon"><Icon size={16} strokeWidth={2} /></span>}

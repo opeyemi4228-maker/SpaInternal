@@ -1,5 +1,5 @@
 'use client';
-import { Suspense } from 'react';
+import { Suspense, useEffect } from 'react';
 import { StoreProvider, useStore } from '../src/store/store';
 import { PinPrompt } from '../src/components/ui';
 import Layout from '../src/components/Layout';
@@ -9,6 +9,11 @@ const Boot = () => <div className="boot">Loading ESB Brand…</div>;
 
 /** Loads the session, then shows the sign-in page or the signed-in shell around the current screen. */
 export default function Providers({ children }) {
+  // Keep the screens on this device so the app opens without a connection (not while developing: code changes constantly).
+  useEffect(() => {
+    if (process.env.NODE_ENV !== 'production' || !('serviceWorker' in navigator)) return;
+    navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready).then((r) => r.active?.postMessage('refresh')).catch(() => {});
+  }, []);
   return (
     <StoreProvider>
       <Gate>{children}</Gate>

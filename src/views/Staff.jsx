@@ -1,32 +1,15 @@
 'use client';
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
+import { LeaveModal, SwapModal } from './MyDay';
+import StaffHero from '../components/StaffHero';
 import { useSearchParams } from '../lib/router';
-import { Check, ChevronLeft, ChevronRight, Copy, Download, X } from 'lucide-react';
+import { Repeat, Plane, Check, ChevronLeft, ChevronRight, Copy, X } from 'lucide-react';
 import { useStore, useLookups } from '../store/store';
 import { Badge, Empty, Locked, Person, Tabs } from '../components/ui';
-import { addDays, fmtDate, fmtTimeShort, naira, sum } from '../lib/format';
+import { addDays, fmtDate, fmtTimeShort, sum } from '../lib/format';
 import { access, can } from '../lib/permissions';
 import { ROLES } from '../lib/permissions';
 import { shiftRecord } from '../lib/availability';
-
-/** Commission engine (Section 9.3): % of net service, % of net retail, 100% tips, refunds reversed. */
-export function commissionFor(state, staffId, from, to) {
-  const st = state.settings;
-  let service = 0, retail = 0, tips = 0, serviceRev = 0, retailRev = 0, count = 0;
-  for (const s of state.sales) {
-    if (s.date < from || s.date > to) continue;
-    const discRatio = s.subtotal ? 1 - s.discount / s.subtotal : 1;
-    const refundRatio = s.total ? 1 - (s.refunded || 0) / s.total : 1;
-    for (const i of s.items) {
-      if (i.staffId !== staffId) continue;
-      const net = i.price * i.qty * discRatio * refundRatio;
-      if (i.kind === 'service') { serviceRev += net; service += (net * st.serviceCommission) / 100; count += 1; }
-      if (i.kind === 'product') { retailRev += net; retail += (net * st.retailCommission) / 100; }
-    }
-    if (s.tipStaffId === staffId) tips += s.tip;
-  }
-  return { service, retail, tips, serviceRev, retailRev, count, total: service + retail + tips };
-}
 
 const TEMPLATES = { early: [540, 1020], mid: [600, 1140], late: [750, 1260] };
 const CYCLE = ['early', 'mid', 'late', 'off', 'leave'];
@@ -34,21 +17,24 @@ const CYCLE = ['early', 'mid', 'late', 'off', 'leave'];
 export default function Staff() {
   const { role } = useStore();
   const [params, setParams] = useSearchParams();
+  const [leave, setLeave] = useState(false);
+  const [swap, setSwap] = useState(false);
   const tab = params.get('tab') || 'roster';
-  if (!can(role, 'rosters') && !can(role, 'commissions')) return <Locked what="staff" />;
+  if (!can(role, 'rosters')) return <Locked what="staff" />;
   const tabs = [
     { id: 'roster', label: 'Roster' },
     ...(can(role, 'approve') ? [{ id: 'requests', label: 'Leave & swaps' }] : []),
-    ...(can(role, 'commissions') ? [{ id: 'commissions', label: 'Commissions' }] : []),
     { id: 'team', label: 'Team' },
   ];
   return (
     <>
-      <div className="page-head"><div><h1 className="page-title">Staff & rosters</h1><p className="page-sub">Shifts, leave and swaps replace the WhatsApp staff group</p></div></div>
+      <StaffHero current="/staff" title="Staff & rosters" text="Shifts, leave and swaps for every branch, in place of the WhatsApp staff group."
+        actions={role !== 'owner' && <><button className="btn" onClick={() => setSwap(true)}><Repeat size={16} />Swap a shift</button><button className="btn primary" onClick={() => setLeave(true)}><Plane size={16} />Request leave</button></>} />
+      {leave && <LeaveModal onClose={() => setLeave(false)} />}
+      {swap && <SwapModal onClose={() => setSwap(false)} />}
       <Tabs value={tab} onChange={(t) => setParams({ tab: t })} tabs={tabs} />
       {tab === 'roster' && <Roster />}
       {tab === 'requests' && <Requests />}
-      {tab === 'commissions' && <Commissions />}
       {tab === 'team' && <Team />}
     </>
   );
@@ -168,55 +154,10 @@ function Requests() {
   );
 }
 
-function Commissions() {
-  const { state, now, role, user } = useStore();
-  const [period, setPeriod] = useState('this');
-  const first = `${now.today.slice(0, 8)}01`;
-  const prevFirst = `${addDays(first, -1).slice(0, 8)}01`;
-  const [from, to] = period === 'this' ? [first, now.today] : period === 'last' ? [prevFirst, addDays(first, -1)] : [addDays(now.today, -29), now.today];
-  let th = state.staff.filter((s) => s.role === 'therapist');
-  if (access(role, 'commissions') === 'own') th = th.filter((s) => s.id === user.id);
-  const rows = useMemo(() => th.map((t) => ({ t, ...commissionFor(state, t.id, from, to) })).sort((a, b) => b.total - a.total), [state, from, to, th.length]); // eslint-disable-line react-hooks/exhaustive-deps
-  const exportCsv = () => {
-    const csv = [['Therapist', 'Treatments', 'Service revenue', 'Service commission', 'Retail revenue', 'Retail commission', 'Tips', 'Total payable'],
-      ...rows.map((r) => [r.t.name, r.count, Math.round(r.serviceRev), Math.round(r.service), Math.round(r.retailRev), Math.round(r.retail), r.tips, Math.round(r.total)])].map((r) => r.join(',')).join('\n');
-    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = `commissions-${from}-to-${to}.csv`; a.click();
-  };
-  return (
-    <div className="card">
-      <div className="card-head">
-        <div><div className="card-title">Commission & tips</div><div className="card-sub">{state.settings.serviceCommission}% of net service · {state.settings.retailCommission}% of net retail · tips 100% · refunds reversed · {fmtDate(from)} – {fmtDate(to)}</div></div>
-        <div className="row">
-          <select className="select sm" value={period} onChange={(e) => setPeriod(e.target.value)} aria-label="Period"><option value="this">This month</option><option value="last">Last month</option><option value="30">Last 30 days</option></select>
-          {can(role, 'finance') && <button className="btn sm" onClick={exportCsv}><Download size={14} />Payroll export</button>}
-        </div>
-      </div>
-      <div className="table-wrap mt-12">
-        <table className="table">
-          <thead><tr><th>Therapist</th><th className="r">Treatments</th><th className="r">Service revenue</th><th className="r">Service comm.</th><th className="r">Retail comm.</th><th className="r">Tips</th><th className="r">Total payable</th></tr></thead>
-          <tbody>
-            {rows.map((r) => (
-              <tr key={r.t.id}>
-                <td><Person name={r.t.name} sub={`${r.t.level} · ${r.t.title}`} size="sm" /></td>
-                <td className="r num">{r.count}</td>
-                <td className="r num">{naira(r.serviceRev)}</td>
-                <td className="r num">{naira(r.service)}</td>
-                <td className="r num">{naira(r.retail)}</td>
-                <td className="r num">{naira(r.tips)}</td>
-                <td className="r num strong">{naira(r.total)}</td>
-              </tr>
-            ))}
-          </tbody>
-          {rows.length > 1 && <tfoot><tr><td className="strong" style={{ padding: '12px 20px' }}>Total</td><td className="r num strong">{sum(rows, (r) => r.count)}</td><td className="r num strong">{naira(sum(rows, (r) => r.serviceRev))}</td><td className="r num strong">{naira(sum(rows, (r) => r.service))}</td><td className="r num strong">{naira(sum(rows, (r) => r.retail))}</td><td className="r num strong">{naira(sum(rows, (r) => r.tips))}</td><td className="r num strong" style={{ paddingRight: 20 }}>{naira(sum(rows, (r) => r.total))}</td></tr></tfoot>}
-        </table>
-      </div>
-    </div>
-  );
-}
 
 function Team() {
   const { state, role } = useStore();
-  const SKILL = { massage: 'Massage', prenatal: 'Prenatal', facial: 'Facials', body: 'Body', nails: 'Nails', waxing: 'Waxing', mens: "Men's grooming" };
+  const SKILL = { massage: 'Massage', prenatal: 'Prenatal', facial: 'Facials', body: 'Body', nails: 'Nails', waxing: 'Waxing', mens: "Men's grooming", iv: 'IV therapy', derma: 'Derma', dental: 'Dental' };
   return (
     <div className="grid g-3">
       {state.staff.map((s) => (

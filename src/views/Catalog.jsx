@@ -279,7 +279,7 @@ function ServiceDrawer({ id, onPick, onClose, stats, cost, cats, acc, money, sho
         </div>
         <div>
           <p className="cx-section-label">Rooms</p>
-          <div className="row wrap mt-8" style={{ gap: 6 }}>{s.roomTypes.map((r) => <span key={r} className="cx-tag">{roomLabel(r)}</span>)}</div>
+          <div className="row wrap mt-8" style={{ gap: 6 }}>{s.roomTypes.map((r) => <span key={r} className="cx-tag">{roomLabel(r)}</span>)}{(s.equipment || []).map((id) => { const e = (state.equipment || []).find((x) => x.id === id); return e ? <span key={id} className={`cx-tag ${e.status === 'ok' ? 'info' : 'bad'}`}>{e.name}{e.status === 'ok' ? '' : ' · out of order'}</span> : null; })}</div>
         </div>
         {s.contraindications.length > 0 && <div className="callout critical small"><ShieldAlert size={16} /><div><b>Avoid when the client has:</b> {s.contraindications.join(', ')}. The booking screen warns the desk when a client's record matches.</div></div>}
         {showCost && s.recipe.length > 0 && (
@@ -310,8 +310,8 @@ function ServiceDrawer({ id, onPick, onClose, stats, cost, cats, acc, money, sho
 }
 
 function EditService({ s, onClose, propose }) {
-  const { run, toast } = useStore();
-  const [f, setF] = useState({ price: s.price, duration: s.duration, buffer: s.buffer, online: s.online, deposit: s.deposit, description: s.description ?? '', contraindications: s.contraindications.join(', ') });
+  const { state, run, toast } = useStore();
+  const [f, setF] = useState({ price: s.price, duration: s.duration, buffer: s.buffer, online: s.online, deposit: s.deposit, description: s.description ?? '', contraindications: s.contraindications.join(', '), equipment: s.equipment || [] });
   const [busy, setBusy] = useState(false);
   const save = async () => {
     setBusy(true);
@@ -333,6 +333,8 @@ function EditService({ s, onClose, propose }) {
           <div className="field"><label>Deposit rule</label><select className="select" value={f.deposit} onChange={(e) => setF({ ...f, deposit: e.target.value })}><option value="online">50% for online bookings</option><option value="none">No deposit</option></select></div>
           <div className="field full"><label>Website description</label><textarea className="textarea" value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} placeholder="What to expect, benefits, who it suits…" /></div>
           <div className="field full"><label>Avoid when the client has (comma-separated)</label><input className="input" value={f.contraindications} onChange={(e) => setF({ ...f, contraindications: e.target.value })} placeholder="e.g. pregnancy, high blood pressure" /></div>
+          {(state.equipment || []).length > 0 && <div className="field full"><label>Equipment needed (checked before a slot is offered)</label>
+            <div className="quick">{state.equipment.map((e) => <button key={e.id} type="button" className={`chip ${f.equipment.includes(e.id) ? 'on' : ''}`} aria-pressed={f.equipment.includes(e.id)} onClick={() => setF({ ...f, equipment: f.equipment.includes(e.id) ? f.equipment.filter((x) => x !== e.id) : [...f.equipment, e.id] })}>{e.name}</button>)}</div></div>}
           <label className="check full"><input type="checkbox" checked={f.online} onChange={(e) => setF({ ...f, online: e.target.checked })} />Bookable online</label>
         </>}
       </div>

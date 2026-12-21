@@ -7,7 +7,7 @@ import Providers from './providers';
 
 export const metadata = {
   title: { default: 'ESB Brand · Internal', template: '%s · ESB Brand' },
-  description: 'ESB Brand internal platform: Derma Aesthetics & Pharmaceuticals, Skincare Kitchen, Rejuvenating Spa & Aesthetics, Dental Clinic and Skin Institute.',
+  description: 'ESB Brand internal platform: Derma Aesthetics & Pharmaceuticals, Skincare Kitchen, Rejuvenating Spa & Aesthetics and Dental Clinic.',
   applicationName: 'ESB Brand Internal',
   icons: { icon: { url: '/favicon.svg', type: 'image/svg+xml' } },
   manifest: '/manifest.webmanifest',

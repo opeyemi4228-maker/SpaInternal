@@ -1,5 +1,5 @@
 /**
- * ESB Brand: internal operations API (Derma, Skincare Kitchen, Rejuvenating Spa, Dental Clinic, Skin Institute).
+ * ESB Brand: internal operations API (Derma, Skincare Kitchen, Rejuvenating Spa, Dental Clinic).
  * Served by Next.js from app/api/[...path]/route.js, so it runs on Vercel as well as with `next dev`/`next start`.
  *
  *   POST /api/login            { email, password, remember? } -> sets an HttpOnly session cookie
@@ -14,10 +14,13 @@
  *   POST /api/account/password { current, next }
  *   GET  /api/admin/export                                 -> owner: full JSON export (no secrets)
  *   POST /api/admin/reset                                  -> owner, demo mode: fresh sample data
+ *   GET  /api/cron                                         -> Vercel Cron (Authorization: Bearer CRON_SECRET): daily follow-ups
  *
  * Environment: DATABASE_URL or POSTGRES_URL (Postgres; required on Vercel), DB_FILE (local SQLite,
  *              default data/spa.db), DEMO (1 = sample data and demo logins), OWNER_EMAIL / OWNER_PASSWORD
- *              (first run with DEMO=0), DEMO_ROLLOVER (1 = fresh sample data each day).
+ *              (first run with DEMO=0), DEMO_ROLLOVER (1 = fresh sample data each day), CRON_SECRET,
+ *              ESB_SERVER_URL (desktop app only: pass every request on to this server),
+ *              TERMII_API_KEY / TERMII_SENDER_ID (SMS), RESEND_API_KEY / EMAIL_FROM (email). See server/messaging.js.
  */
 import { randomBytes } from 'node:crypto';
 import { openDb } from './db.js';
@@ -26,10 +29,14 @@ import { createAuth, hashSecret, verifySecret, Limiter } from './auth.js';
 import { viewState, viewOps, viewEntity, viewContext } from './redact.js';
 import { buildSeed } from '../src/data/seed.js';
 import { migrateEsb } from '../src/data/esb.js';
-import { ACTIONS, permissionError, setBookingStatus } from '../src/store/actions.js';
+import { PHOTO_VIEWS } from '../src/lib/progress.js';
+import { migrateSystem1 } from '../src/data/system1.js';
+import { ACTIONS, clinicalError, permissionError, setBookingStatus, queueFollowUps, logMessage } from '../src/store/actions.js';
+import { providers, deliver } from './messaging.js';
 import { getNow, nowTs } from '../src/lib/clock.js';
 import { uid } from '../src/lib/format.js';
-import { can } from '../src/lib/permissions.js';
+import { can, REQUEST_ROLES } from '../src/lib/permissions.js';
+import { replay, validKey } from '../src/lib/replay.js';
 
 const DEMO = process.env.DEMO !== '0';
 const DEMO_PASSWORD = 'spa-demo-2026';
@@ -40,6 +47,8 @@ const SYSTEM = { id: 'system', name: 'System', role: 'owner' };
 function prepareSeed() {
   const s = buildSeed();
   migrateEsb(s, { today: getNow().today, demo: DEMO });
+  migrateSystem1(s, { today: getNow().today, demo: DEMO });
+  s.messagingStatus = providers();
   const ownerPassword = process.env.OWNER_PASSWORD;
   if (!DEMO && (!ownerPassword || ownerPassword.length < 10)) {
     throw Object.assign(new Error('First run with DEMO=0 needs OWNER_PASSWORD (10+ characters) and optionally OWNER_EMAIL.'), { setup: true });
@@ -77,6 +86,9 @@ async function boot() {
   const { change } = await engine.mutate((s) => {
     s.accessRequests ||= [];
     migrateEsb(s, { today: getNow().today, demo: DEMO, staffSecret });
+    migrateSystem1(s, { today: getNow().today, demo: DEMO });
+    const m = providers();
+    if (s.messagingStatus?.sms !== m.sms || s.messagingStatus?.email !== m.email) s.messagingStatus = m;
     // Demo mode lists every login on the sign-in page, so they must all work. A database
     // first set up with DEMO=0 has private passwords: switch it to the demo ones, once.
     if (DEMO && s.loginMode !== 'demo') {
@@ -125,13 +137,14 @@ function makeReq(request) {
     ip: (h.get('x-real-ip') || h.get('x-forwarded-for')?.split(',')[0] || 'local').trim(),
     secure: proto === 'https',
     agent: h.get('user-agent') || '',
+    header: (name) => h.get(name),
     cookie: (name) => cookies[name] ?? null,
   };
 }
 
 const clean = (v, max) => String(v ?? '').trim().slice(0, max);
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const SIGNUP_ROLES = ['manager', 'frontdesk', 'therapist', 'attendant', 'inventory', 'accountant'];
+const SIGNUP_ROLES = REQUEST_ROLES;
 
 function hooks(draft, user, extra = {}) {
   return {
@@ -146,6 +159,41 @@ function hooks(draft, user, extra = {}) {
 async function runSystem({ engine }, fn) {
   const { out } = await engine.mutate((draft) => { const n = fn(draft, hooks(draft, SYSTEM)); return n ? n : { abort: true }; });
   return out;
+}
+
+/* ---------------- Follow-ups and message delivery ---------------- */
+/** Queue today's follow-ups once a day. */
+async function runFollowUps(c, today) {
+  const { out } = await c.engine.mutate((d) => (d.followupsRunFor === today ? { abort: true } : queueFollowUps(d, hooks(d, SYSTEM), today)));
+  return out?.abort ? null : out;
+}
+
+/** Send up to 20 queued messages. They are claimed first so two server instances never send the same one. */
+async function deliverOutbox(c) {
+  const t = Date.now();
+  const stale = (m) => m.status === 'sending' && t - (m.claimedAt || 0) > 10 * 60000;
+  if (!(c.engine.state.outbox || []).some((m) => m.status === 'queued' || stale(m))) return 0;
+  const { out } = await c.engine.mutate((d) => {
+    const ids = [];
+    for (const m of d.outbox || []) {
+      if (stale(m)) { m.status = 'failed'; m.error = 'Interrupted while sending. Retry to send it again.'; continue; }
+      if (m.status === 'queued' && ids.length < 20) { m.status = 'sending'; m.claimedAt = t; m.attempts = (m.attempts || 0) + 1; ids.push(m.id); }
+    }
+    return { ids };
+  });
+  const batch = (out?.ids || []).map((id) => c.engine.state.outbox.find((m) => m.id === id)).filter(Boolean);
+  if (!batch.length) return 0;
+  const results = await Promise.all(batch.map((m) => deliver(m).then((r) => [m.id, r])));
+  await c.engine.mutate((d) => {
+    for (const [id, r] of results) {
+      const m = d.outbox.find((x) => x.id === id);
+      if (!m || m.status !== 'sending') continue;
+      Object.assign(m, { status: r.status, error: r.error ?? null, providerId: r.providerId ?? null, sentAt: r.status === 'failed' ? null : nowTs() });
+      if (r.status !== 'failed') logMessage(d, d.clients.find((x) => x.id === m.clientId), m.channel, `${r.status === 'logged' ? '(Recorded, not sent: no provider connected) ' : ''}${m.text}`);
+    }
+    return {};
+  });
+  return batch.length;
 }
 
 /* ---------------- Background jobs (run on requests, at most every 20 s per instance) ---------------- */
@@ -175,6 +223,10 @@ async function jobs(c) {
     }
     // 3. Demo only: start a fresh sample day when the date changes (DEMO_ROLLOVER=1).
     if (DEMO && process.env.DEMO_ROLLOVER === '1' && s.seededFor !== now.today) await c.engine.replaceAll(prepareSeed());
+    // 4. Follow-ups: once a day from 8 am Lagos time (Vercel Cron also calls /api/cron at 8 am).
+    if (c.engine.state.followupsRunFor !== now.today && now.mins >= 8 * 60) await runFollowUps(c, now.today);
+    // 5. Deliver queued SMS and email.
+    await deliverOutbox(c);
     if (!G.purgedAt || t - G.purgedAt > 10 * 60000) { G.purgedAt = t; await c.auth.purge(); }
   } catch (e) { console.error('[jobs] failed', e); }
 }
@@ -190,6 +242,7 @@ async function route(c, req, res, path, body) {
   if (key === 'GET config') {
     return res.json(200, {
       demo: DEMO,
+      offline: 1, // understands action keys, so offline work can be sent safely
       branch: engine.state.branch?.name,
       demoAccounts: DEMO ? engine.state.staff.filter((s) => s.active).map((s) => ({ name: s.name, role: s.role, title: s.title, email: s.email })) : [],
       demoPassword: DEMO ? DEMO_PASSWORD : null,
@@ -201,6 +254,15 @@ async function route(c, req, res, path, body) {
     if (r.error) return res.json(r.status, { error: r.error });
     await runSystem(c, (s, h) => { h.audit('user.login', r.staff.name); s.audit[0].userId = r.staff.id; return 1; });
     return res.json(200, { user: me(r.staff) });
+  }
+  if (key === 'GET cron') {
+    const secret = process.env.CRON_SECRET;
+    if (!secret || req.header('authorization') !== `Bearer ${secret}`) return res.json(401, { error: 'Not allowed.' });
+    const today = getNow().today;
+    const queued = await runFollowUps(c, today);
+    let sent = 0;
+    for (let i = 0; i < 10; i++) { const n = await deliverOutbox(c); sent += n; if (!n) break; }
+    return res.json(200, { ok: true, today, queued: queued?.queued ?? 0, processed: sent });
   }
   if (key === 'POST logout') { await auth.logout(req, res); return res.json(200, { ok: true }); }
 
@@ -264,7 +326,7 @@ async function route(c, req, res, path, body) {
   if (key === 'GET state') {
     await jobs(c);
     // Next.js and Vercel compress the response (about 2 MB of JSON becomes ~250 KB).
-    return res.json(200, { rev: engine.rev, user: me(user), state: viewState(engine.state, user) });
+    return res.json(200, { rev: engine.rev, user: me(user), offline: 1, state: viewState(engine.state, user) });
   }
 
   if (key === 'GET changes') {
@@ -280,11 +342,61 @@ async function route(c, req, res, path, body) {
     return res.json(200, { rev: engine.rev, changes });
   }
 
+  // Progress photos: only the people treating the client and managers, checked on every request.
+  if (key === 'POST photos') {
+    const denied = can(user.role, 'progress') ? clinicalError(engine.state, user, clean(body?.clientId, 60)) : 'Only the clinical team and managers keep photos.';
+    if (denied) return res.json(403, { error: denied });
+    if (body.agreed !== true) return res.json(422, { error: 'The client must agree to the photo first.' });
+    const image = String(body.image || '');
+    if (!/^\/9j\/[A-Za-z0-9+/]+=*$/.test(image)) return res.json(422, { error: 'That photo can’t be read. Try another one.' });
+    if (image.length > 900000) return res.json(413, { error: 'That photo is too large.' });
+    const today = getNow().today;
+    const id = uid('ph');
+    await db.files.put(id, image);
+    let done = false;
+    try {
+      const { out } = await engine.mutate((d) => {
+        const client = d.clients.find((x) => x.id === body.clientId);
+        if (!client) return { abort: true, error: 'Client not found.' };
+        const plan = body.planId ? d.treatmentPlans.find((x) => x.id === body.planId && x.clientId === client.id) : null;
+        const date = /^\d{4}-\d{2}-\d{2}$/.test(String(body.date)) && body.date <= today ? body.date : today;
+        d.photos.unshift({ id, clientId: client.id, planId: plan?.id ?? null, date, view: Object.hasOwn(PHOTO_VIEWS, body.view) ? body.view : 'area', by: user.id, ts: nowTs() });
+        hooks(d, user).audit('photo.add', `Progress photo · ${client.name}`, '—', 'client agreed');
+        return {};
+      });
+      if (out?.abort) return res.json(422, { error: out.error });
+      done = true;
+    } finally { if (!done) await db.files.del(id); }
+    return res.json(200, { ok: true, id });
+  }
+  const photo = path.match(/^photos\/([\w-]+)(\/remove)?$/);
+  if (photo) {
+    const meta = (engine.state.photos || []).find((x) => x.id === photo[1]);
+    if (!meta || !can(user.role, 'progress') || !viewEntity('photos', meta, viewContext(engine.state, user))) return res.json(404, { error: 'Photo not found.' });
+    if (req.method === 'GET' && !photo[2]) {
+      const data = await db.files.get(meta.id);
+      return data ? new Response(Buffer.from(data, 'base64'), { headers: { ...BASE_HEADERS, 'Content-Type': 'image/jpeg' } }) : res.json(404, { error: 'Photo not found.' });
+    }
+    if (req.method === 'POST' && photo[2]) {
+      if (meta.by !== user.id && !['owner', 'manager'].includes(user.role)) return res.json(403, { error: 'Only the person who took it or a manager can delete a photo.' });
+      await engine.mutate((d) => { d.photos = d.photos.filter((x) => x.id !== meta.id); hooks(d, user).audit('photo.remove', `Progress photo · ${d.clients.find((x) => x.id === meta.clientId)?.name}`, meta.date, 'deleted'); return {}; });
+      await db.files.del(meta.id);
+      return res.json(200, { ok: true });
+    }
+  }
+
   const action = path.match(/^actions\/([\w.-]+)$/);
   if (req.method === 'POST' && action) {
     const name = action[1];
     const def = Object.hasOwn(ACTIONS, name) ? ACTIONS[name] : null;
     const args = body?.args && typeof body.args === 'object' ? body.args : {};
+    // Every action carries a key, so sending it twice (a lost reply, work synced after an outage) saves it once.
+    const key = validKey(body?.key) ? body.key : null;
+    // Work done offline also says when it was done: accepted up to 7 days back, never in the future.
+    const at = Number(body?.at);
+    const doneAt = key && Number.isFinite(at) && at < Date.now() && at > Date.now() - 7 * 86400000 ? at : null;
+    const before = key && engine.state.syncLog?.find((x) => x.id === key);
+    if (before) return before.userId === user.id ? res.json(200, { ok: true, result: {}, duplicate: true, rev: null, ops: null }) : res.json(409, { error: 'That change belongs to someone else.' });
     const denied = permissionError(def, engine.state, user, args);
     if (denied) return res.json(def ? 403 : 404, { error: denied });
 
@@ -304,8 +416,16 @@ async function route(c, req, res, path, body) {
       const latestUser = draft.staff.find((s) => s.id === user.id) ?? user;
       const again = permissionError(def, draft, latestUser, args);
       if (again) return { abort: true, error: again, denied: true };
-      return ACTIONS[name].run(draft, hooks(draft, latestUser, { approvedBy, revokeSessions: (id) => revokes.push(id) }), args) ?? {};
+      if (key && draft.syncLog?.some((x) => x.id === key)) return { abort: true, duplicate: true };
+      const out = replay({ key, at: doneAt }, () => {
+        const h = hooks(draft, latestUser, { approvedBy, revokeSessions: (id) => revokes.push(id) });
+        if (doneAt) { const log = h.audit; h.audit = (...a) => { log(...a); draft.audit[0].offline = true; draft.audit[0].syncedAt = Date.now(); }; }
+        return ACTIONS[name].run(draft, h, args) ?? {};
+      });
+      if (key && !out.abort) draft.syncLog = [{ id: key, userId: latestUser.id, name, ts: Date.now() }, ...(draft.syncLog || [])].slice(0, 5000);
+      return out;
     });
+    if (result?.duplicate) return res.json(200, { ok: true, result: {}, duplicate: true, rev: null, ops: null });
     if (result?.abort) return res.json(result.denied ? 403 : 422, { error: result.error, errors: result.errors });
     for (const id of revokes) await auth.revokeSessions(id);
     const ops = change ? viewOps(change.ops, engine.state, engine.state.staff.find((s) => s.id === user.id) ?? user) ?? [] : null;
@@ -341,8 +461,31 @@ async function route(c, req, res, path, body) {
   return res.json(404, { error: 'Not found.' });
 }
 
+/**
+ * Desktop app connected to the ESB server: this computer only passes requests on. When the server
+ * can't be reached it says so (503), and the app carries on offline.
+ */
+async function passOn(request, base) {
+  const { pathname, search } = new URL(request.url);
+  const headers = { 'content-type': request.headers.get('content-type') || 'application/json' };
+  for (const h of ['cookie', 'user-agent']) if (request.headers.get(h)) headers[h] = request.headers.get(h);
+  try {
+    const r = await fetch(new URL(pathname + search, base), {
+      method: request.method, headers, redirect: 'manual', signal: AbortSignal.timeout(18000),
+      body: request.method === 'GET' ? undefined : await request.text(),
+    });
+    const out = new Headers({ ...BASE_HEADERS, 'Content-Type': r.headers.get('content-type') || 'application/json' });
+    if (r.headers.get('content-disposition')) out.set('Content-Disposition', r.headers.get('content-disposition'));
+    for (const c of r.headers.getSetCookie()) out.append('Set-Cookie', c.replace(/;\s*Secure/i, '')); // this window is http://127.0.0.1
+    return new Response(await r.arrayBuffer(), { status: r.status, headers: out });
+  } catch {
+    return new Response(JSON.stringify({ error: 'Can’t reach the ESB server. Check the internet connection.' }), { status: 503, headers: { ...BASE_HEADERS, 'Content-Type': 'application/json' } });
+  }
+}
+
 /** Entry point: a standard Request in, a Response out. */
 export async function handle(request) {
+  if (process.env.ESB_SERVER_URL) return passOn(request, process.env.ESB_SERVER_URL);
   const res = new Res();
   const req = makeReq(request);
   const path = req.url.pathname.replace(/^\/api\/?/, '').replace(/\/$/, '');

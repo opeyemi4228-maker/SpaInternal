@@ -5,6 +5,9 @@ import {
   AlertTriangle, FlaskConical, Scale, Smile, Syringe, Banknote, CalendarPlus, Check, ChevronLeft, ChevronRight, Coins, CreditCard, Download, Droplets, Flower2, Gem, Gift, Hand, Landmark, Leaf, Lightbulb,
   PauseCircle, Plus, Printer, Receipt, RotateCcw, Scissors, Send, ShoppingBag, Smartphone, Sparkles, Star, Ticket, Undo2, UserCheck, Wallet, X,
 } from 'lucide-react';
+import { activeOwner, sellers } from '../lib/sales';
+import { TIERS } from '../lib/crm';
+import { useClientIndex } from '../lib/useCrm';
 import { useStore, useLookups } from '../store/store';
 import { Badge, Drawer, Locked, Modal, Person, StatusBadge, Tabs } from '../components/ui';
 import { KpiCard } from '../components/dash';
@@ -14,6 +17,7 @@ import { BookingDrawer, ClientFlags, ClientPicker, NewBookingModal } from '../co
 import { addDays, fmtTime, naira, num, sum, uid } from '../lib/format';
 import { priceBill } from '../store/actions';
 import { can } from '../lib/permissions';
+import { hello, useWhatsApp } from '../lib/whatsapp';
 
 export const METHODS = {
   cash: 'Cash', card: 'Card (POS)', transfer: 'Bank transfer', online: 'Online / payment link', giftcard: 'Gift card', package: 'Package credit', membership: 'Membership credit', points: 'Loyalty points',
@@ -113,7 +117,7 @@ function CheckInModal({ b, onClose }) {
       footer={<><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" onClick={async () => {
         const r = await run('booking.checkIn', { id: b.id, lockerNo: locker, robe, intakeSigned: intakeOk });
         if (r.abort) return toast(r.error, 'error');
-        toast(`${c.name.split(' ')[0]} checked in · ${L.staff[b.staffId].name.split(' ')[0]} notified`); onClose();
+        toast(`${c.name.split(' ')[0]} checked in for ${L.staff[b.staffId].name.split(' ')[0]}`); onClose();
       }}><Check size={16} />Check in</button></>}>
       <ClientFlags client={c} service={L.service[b.serviceId]} />
       <div className="form-grid mt-16">
@@ -148,6 +152,7 @@ function POS({ bookingId }) {
   const initialBooking = bookingId ? state.bookings.find((b) => b.id === bookingId) : null;
   const visit = initialBooking ? state.bookings.filter((b) => b.date === initialBooking.date && b.clientId === initialBooking.clientId && !b.checkedOut && ['completed', 'in_treatment', 'checked_in'].includes(b.status)) : [];
   const [clientId, setClientId] = useState(initialBooking?.clientId ?? '');
+  const [soldBy, setSoldBy] = useState(''); // '' = automatic: the advisor at the till, else the client's advisor
   const [lines, setLines] = useState(() => visit.map((b) => ({ key: b.id, kind: 'service', refId: b.serviceId, bookingId: b.id, name: L.service[b.serviceId].name, price: b.price, qty: 1, staffId: b.staffId })));
   const [section, setSection] = useState('services');
   const [sub, setSub] = useState('all');
@@ -165,6 +170,7 @@ function POS({ bookingId }) {
   const saveHeld = (h) => { setHeld(h); try { localStorage.setItem(heldKey(user?.id), JSON.stringify(h)); } catch { /* storage full or blocked */ } };
 
   const client = L.client[clientId];
+  const autoSeller = role === 'sales' ? L.staff[user.id] : activeOwner(state, client);
   const items = lines.map(({ key, name, ...l }) => l);
   // Same pricing the server uses; the server prices again from the catalog when the sale is saved.
   const bill = priceBill(state, { items, promo, discountPct, tip });
@@ -178,6 +184,8 @@ function POS({ bookingId }) {
   const recommended = [...new Set(lines.filter((l) => l.bookingId).flatMap((l) => state.bookings.find((b) => b.id === l.bookingId)?.recommended ?? []))].filter((id) => L.product[id] && !lines.some((l) => l.refId === id));
   const credits = client ? state.credits.filter((c) => c.clientId === client.id && c.status === 'active' && c.creditsLeft > 0) : [];
   const pointsValue = client ? client.loyaltyPoints * state.settings.pointValue : 0;
+  const crmIdx = useClientIndex();
+  const tier = client ? crmIdx.get(client.id) : null;
   const readyList = state.bookings.filter((b) => b.date === now.today && b.status === 'completed' && !b.checkedOut);
   const therapists = state.staff.filter((s) => s.role === 'therapist' && s.active !== false);
   const tipStaff = lines.find((l) => l.staffId)?.staffId;
@@ -196,7 +204,7 @@ function POS({ bookingId }) {
   };
   const addService = (s) => addLine({ kind: 'service', refId: s.id, name: `${s.name} ${s.duration}m`, price: s.price, staffId: null });
   const setLine = (key, patch) => setLines((ls) => ls.map((x) => (x.key === key ? { ...x, ...patch } : x)));
-  const clear = () => { setLines([]); setPayments([]); setDiscountPct(0); setPromo(''); setTip(0); setClientId(''); };
+  const clear = () => { setLines([]); setPayments([]); setDiscountPct(0); setPromo(''); setTip(0); setClientId(''); setSoldBy(''); };
 
   const addPayment = (method) => {
     let amount = Math.max(0, due);
@@ -207,22 +215,22 @@ function POS({ bookingId }) {
 
   const hold = () => {
     if (!lines.length) return;
-    saveHeld([{ id: uid('hb'), ts: Date.now(), clientId, lines, discountPct, promo, tip, total }, ...held].slice(0, 8));
+    saveHeld([{ id: uid('hb'), ts: Date.now(), clientId, soldBy, lines, discountPct, promo, tip, total }, ...held].slice(0, 8));
     clear();
     if (bookingId) nav('/front-desk?tab=pos', { replace: true });
     toast('Sale parked · pick it up from the ticket when the guest is ready');
   };
   const resume = (h) => {
     const rest = held.filter((x) => x.id !== h.id);
-    saveHeld(lines.length ? [{ id: uid('hb'), ts: Date.now(), clientId, lines, discountPct, promo, tip, total }, ...rest] : rest);
-    setLines(h.lines); setClientId(h.clientId || ''); setDiscountPct(h.discountPct || 0); setPromo(h.promo || ''); setTip(h.tip || 0); setPayments([]);
+    saveHeld(lines.length ? [{ id: uid('hb'), ts: Date.now(), clientId, soldBy, lines, discountPct, promo, tip, total }, ...rest] : rest);
+    setLines(h.lines); setClientId(h.clientId || ''); setSoldBy(h.soldBy || ''); setDiscountPct(h.discountPct || 0); setPromo(h.promo || ''); setTip(h.tip || 0); setPayments([]);
   };
 
   const complete = async () => {
     if (!canComplete) return;
     setBusy(true);
     const res = await run('sale.checkout', {
-      clientId: clientId || null, items, discountPct: promoObj ? 0 : discountPct, promo: promoObj?.code ?? null, tip,
+      clientId: clientId || null, sellerId: soldBy || undefined, items, discountPct: promoObj ? 0 : discountPct, promo: promoObj?.code ?? null, tip,
       payments: payments.map((p) => ({ method: p.method, amount: Number(p.amount) || 0, ref: p.ref || undefined })),
     });
     setBusy(false);
@@ -346,8 +354,15 @@ function POS({ bookingId }) {
             <button key={h.id} onClick={() => resume(h)} title="Pick this sale back up">{h.clientId ? L.client[h.clientId]?.name.split(' ')[0] ?? 'Guest' : 'Walk-in'} · {new Date(h.ts).toLocaleTimeString('en-GB', { timeStyle: 'short' })}<i className="cx-num">{naira(h.total, { compact: true })}</i></button>
           ))}</div>}
           <ClientPicker value={clientId} onChange={setClientId} label="Client (optional for retail)" />
+          <div className="field"><label htmlFor="pos-seller">Sold by</label>
+            <select id="pos-seller" className="select" value={soldBy} onChange={(e) => setSoldBy(e.target.value)}>
+              <option value="">{autoSeller ? `${autoSeller.name} (automatic)` : 'No advisor'}</option>
+              {sellers(state).filter((x) => x.id !== autoSeller?.id).map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+            </select>
+          </div>
           {client && <div className="row wrap" style={{ gap: 6, marginTop: 8 }}>
             <span className="cx-tag"><Coins size={12} />{num(client.loyaltyPoints)} pts · {naira(pointsValue, { compact: true })}</span>
+            {tier && <span className={`cx-tag ${tier.tier === 'silver' ? '' : 'warn'}`} title={`${naira(tier.spend12)} spent in 12 months`}>{TIERS[tier.tier].label}{TIERS[tier.tier].mult > 1 ? ` · ×${TIERS[tier.tier].mult} points` : ''}</span>}
             {credits.map((c) => <span key={c.id} className="cx-tag info"><Ticket size={12} />{L.plan[c.planId]?.name} · {c.creditsLeft} left</span>)}
             {client.tags.slice(0, 2).map((t) => <span key={t} className="cx-tag">{t}</span>)}
           </div>}
@@ -457,7 +472,7 @@ function ReceiptPaper({ sale, client }) {
       <div className="c">{branchNames || 'Rejuvenating Spa & Aesthetics'}<br />{state.branch?.address}<br />{state.branch?.phone}</div>
       <hr />
       <div className="r m"><span>{sale.receipt}</span><span>{new Date(sale.ts).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' })}</span></div>
-      <div className="r m"><span>Served by {L.staff[sale.cashierId]?.name.split(' ')[0] ?? '—'}</span><span>{client ? client.name : 'Walk-in'}</span></div>
+      <div className="r m"><span>Served by {L.staff[sale.cashierId]?.name.split(' ')[0] ?? '—'}{sale.sellerId && sale.sellerId !== sale.cashierId ? ` · sold by ${L.staff[sale.sellerId]?.name.split(' ')[0] ?? '—'}` : ''}</span><span>{client ? client.name : 'Walk-in'}</span></div>
       <hr />
       {sale.items.map((i, n) => <div key={n} className="r"><span>{i.qty > 1 ? `${i.qty} × ` : ''}{i.name}</span><span>{naira(i.price * i.qty)}</span></div>)}
       <hr />
@@ -478,11 +493,13 @@ function ReceiptPaper({ sale, client }) {
 }
 
 function ReceiptView({ sale, client, onNew }) {
+  const { write } = useWhatsApp();
   const { run, state } = useStore();
   const [rebook, setRebook] = useState(false);
   const [rebooked, setRebooked] = useState(false);
   const svcItem = sale.items.find((i) => i.kind === 'service');
-  const points = client ? Math.floor(((sale.total - sale.tip) / 1000) * state.settings.pointsPerThousand) : 0;
+  const points = sale.loyalty?.earned ?? (client ? Math.floor(((sale.total - sale.tip) / 1000) * state.settings.pointsPerThousand) : 0);
+  const bonuses = sale.loyalty?.bonuses ?? [];
   useEffect(() => {
     const h = (e) => { if (e.key === 'Enter' && !(e.target instanceof HTMLElement && ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(e.target.tagName))) onNew(); };
     window.addEventListener('keydown', h);
@@ -495,8 +512,9 @@ function ReceiptView({ sale, client, onNew }) {
         <div><div className="cx-title" style={{ fontSize: 30 }}>Paid {naira(sale.total)}</div><p className="cx-lede">{sale.receipt}{sale.change > 0 ? ` · give ${naira(sale.change)} change` : ''}</p></div>
         {sale.change > 0 && <div className="cx-due change" style={{ margin: 0 }}><span>Change to give</span><b className="cx-num">{naira(sale.change)}</b></div>}
         <div className="row wrap" style={{ gap: 6 }}>
-          {client && <span className="cx-tag good"><Send size={12} />Receipt sent to {client.name.split(' ')[0]} on WhatsApp</span>}
-          {points > 0 && <span className="cx-tag"><Coins size={12} />+{points} loyalty points</span>}
+                    {points > 0 && <span className="cx-tag"><Coins size={12} />+{points} loyalty points{sale.loyalty?.mult > 1 ? ` (${TIERS[sale.loyalty.tier].label} ×${sale.loyalty.mult})` : ''}</span>}
+          {bonuses.map((b) => <span key={b.label} className="cx-tag good"><Coins size={12} />+{b.pts} · {b.label}</span>)}
+          {sale.loyalty?.referrer && <span className="cx-tag good"><Coins size={12} />+{sale.loyalty.referrer.pts} to {sale.loyalty.referrer.name.split(' ')[0]} for the referral</span>}
           {sale.giftCodes?.length > 0 && <span className="cx-tag warn"><Gift size={12} />{sale.giftCodes.length} gift card{sale.giftCodes.length > 1 ? 's' : ''} issued</span>}
         </div>
         {client && svcItem && (
@@ -508,6 +526,7 @@ function ReceiptView({ sale, client, onNew }) {
         )}
         <div className="row wrap" style={{ gap: 8, marginTop: 'auto' }}>
           <button className="btn" onClick={() => window.print()}><Printer size={15} />Print receipt</button>
+          {client && <button className="btn" onClick={() => write(client, hello(client, `thank you for visiting. Receipt ${sale.receipt}:\n${sale.items.map((i) => `• ${i.name}${i.qty > 1 ? ` × ${i.qty}` : ''}`).join('\n')}\nTotal paid: ${naira(sale.total)}`))}><Send size={15} />WhatsApp receipt</button>}
           <button className="btn primary" onClick={onNew}><Plus size={15} />New sale <kbd style={{ marginLeft: 6, opacity: .7, font: 'inherit', fontSize: 11 }}>↵</kbd></button>
         </div>
       </div>

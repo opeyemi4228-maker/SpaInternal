@@ -2,6 +2,7 @@
 import { useMemo, useState } from 'react';
 import { BadgeCheck, Download, Lock, MessageSquareWarning, Percent, Target, Unlock, Wallet } from 'lucide-react';
 import { useSearchParams } from '../lib/router';
+import StaffHero from '../components/StaffHero';
 import { useStore, useLookups } from '../store/store';
 import { Avatar, Drawer, Locked, Tabs } from '../components/ui';
 import { KpiCard } from '../components/dash';
@@ -37,13 +38,9 @@ export default function Commissions() {
 
   return (
     <div className="cx">
-      <header className="cx-head">
-        <div><h1 className="cx-title">Commissions</h1><p className="cx-lede">Worked out from every sale, session and refund as it happens. Earned when the money comes in.</p></div>
-        <div className="cx-actions">
-          <select className="select" style={{ width: 'auto' }} value={month} onChange={(e) => set('m', e.target.value)} aria-label="Month">{months.map((m) => <option key={m} value={m}>{monthLabel(m)}{m === thisMonth ? ' (so far)' : ''}</option>)}</select>
-          <span className={`cx-tag ${tone}`} style={{ height: 36, padding: '0 14px' }}>{label}</span>
-        </div>
-      </header>
+      <StaffHero current="/commissions" title="Commissions" text="Worked out from every sale, session and refund as it happens. Earned when the money comes in."
+        actions={<><select className="select" style={{ width: 'auto' }} value={month} onChange={(e) => set('m', e.target.value)} aria-label="Month">{months.map((m) => <option key={m} value={m}>{monthLabel(m)}{m === thisMonth ? ' (so far)' : ''}</option>)}</select>
+          <span className={`cx-tag ${tone}`} style={{ height: 36, padding: '0 14px' }}>{label}</span></>} />
       {tabs.length > 1 && <Tabs value={tab} onChange={(t) => set('tab', t)} tabs={tabs} />}
       {tab === 'mine' && <Mine lines={lines.filter((l) => l.staffId === user.id)} sum={sum[user.id]} month={month} period={period} />}
       {tab === 'statements' && team && <Statements lines={lines} sum={sum} month={month} period={period} />}

@@ -2,19 +2,20 @@
 import { nowTs } from '../lib/clock';
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from '../lib/router';
-import { CalendarPlus, CheckCheck, Link2, MessageCircle, RotateCcw, Send, UserRound } from 'lucide-react';
+import { CalendarPlus, CheckCheck, MessageCircle, RotateCcw, Send, UserRound } from 'lucide-react';
 import { useStore, useLookups } from '../store/store';
 import { Avatar, Badge, Empty, Locked, Seg } from '../components/ui';
 import { ClientFlags, NewBookingModal } from '../components/booking';
 import { ago, naira, relDay, fmtTime } from '../lib/format';
 import { can } from '../lib/permissions';
+import { openWhatsApp } from '../lib/whatsapp';
 import { clientStats } from './Clients';
 
 const QUICK = [
-  ['Booking link', 'You can book instantly here: rjv.ng/book 🌿 Pick your treatment, therapist and time.'],
-  ['Location', 'We are at 14 Admiralty Way, Lekki Phase 1. Free parking in front. Map: rjv.ng/map'],
+  ['Book', 'We’d love to see you 🌿 Which treatment would you like, and what day and time suit you? We’ll book it for you here.'],
+  ['Location', 'We are at 14 Admiralty Way, Lekki Phase 1. Free parking in front.'],
   ['Hours', 'We are open daily 9:00 am – 9:00 pm, including public holidays except Christmas Day.'],
-  ['Prices', 'Our full menu and prices: rjv.ng/treatments. Massages from ₦35,000, facials from ₦40,000.'],
+  ['Prices', 'Massages from ₦35,000, facials from ₦40,000.'],
   ['Prenatal', 'Yes, our prenatal massage is safe from the second trimester (after 12 weeks), done by trained therapists in a side-lying position. Please complete our health form before your visit.'],
   ['Corporate', 'Thank you! Our corporate wellness packages start at 15% off list for groups of 10+. I’ll email our rate card today — may I have your email?'],
 ];
@@ -31,7 +32,7 @@ export default function Inbox() {
   const list = state.conversations.filter((c) => (filter === 'mine' ? c.assignee === user.id && c.status === 'open' : filter === 'unassigned' ? !c.assignee && c.status === 'open' : c.status === filter))
     .sort((a, b) => b.messages[b.messages.length - 1].ts - a.messages[a.messages.length - 1].ts);
   const active = state.conversations.find((c) => c.id === (activeId ?? list[0]?.id));
-  useEffect(() => { endRef.current?.scrollIntoView({ block: 'end' }); }, [active?.id, active?.messages.length]);
+  useEffect(() => { const box = endRef.current?.parentElement; if (box) box.scrollTop = box.scrollHeight; /* the chat only, never the page */ }, [active?.id, active?.messages.length]);
   useEffect(() => {
     if (active?.unread) run('convo.read', { id: active.id });
   }, [active?.id]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -40,6 +41,8 @@ export default function Inbox() {
 
   const send = async (msg = text) => {
     if (!msg.trim() || !active) return;
+    // The app has no WhatsApp Business connection, so the chat opens with the message typed, ready to send.
+    if (!openWhatsApp(client?.phone, msg.trim())) return toast('This client has no WhatsApp number. Add it on their profile first.', 'error');
     setText('');
     const r = await run('convo.reply', { id: active.id, text: msg.trim() });
     if (r.abort) { setText(msg); toast(r.error, 'error'); }
@@ -97,7 +100,7 @@ export default function Inbox() {
               {active.messages.map((m, i) => (
                 <div key={i} className={`bubble ${m.dir}`}>
                   {m.text}
-                  {m.dir !== 'system' && <div className="meta">{new Date(m.ts).toLocaleTimeString('en-GB', { timeStyle: 'short' })}{m.dir === 'out' && m.by && m.by !== 'system' ? ` · ${L.staff[m.by]?.name.split(' ')[0]}` : m.by === 'system' ? ' · automated' : ''}{m.dir === 'out' && ' ✓✓'}</div>}
+                  {m.dir !== 'system' && <div className="meta">{new Date(m.ts).toLocaleTimeString('en-GB', { timeStyle: 'short' })}{m.dir === 'out' && m.by && m.by !== 'system' ? ` · ${L.staff[m.by]?.name.split(' ')[0]}` : m.by === 'system' ? ' · automated' : ''}</div>}
                 </div>
               ))}
               <div ref={endRef} />
@@ -107,9 +110,9 @@ export default function Inbox() {
               <div className="row">
                 <textarea className="textarea" style={{ minHeight: 44, height: 44 }} placeholder="Type a reply… (Enter to send, Shift+Enter for a new line)" value={text}
                   onChange={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }} />
-                <button className="btn primary" onClick={() => send()} disabled={!text.trim()}><Send size={16} />Send</button>
+                <button className="btn primary" onClick={() => send()} disabled={!text.trim()}><Send size={16} />Send in WhatsApp</button>
               </div>
-              <div className="xs muted">Replies inside 24 h of the client’s last message are free-form; after that WhatsApp requires an approved template.</div>
+              <div className="xs muted">WhatsApp opens with your message typed. Press send there. It’s kept here in the client’s history.</div>
             </div>
           </div>
         ) : <div className="thread"><Empty icon={MessageCircle} title="Select a conversation" /></div>}
@@ -131,7 +134,6 @@ export default function Inbox() {
             <div className="section-title">Actions</div>
             <div className="stack" style={{ gap: 8 }}>
               <button className="btn sm block" onClick={() => setBook({ clientId: client.id, source: 'whatsapp' })}><CalendarPlus size={15} />Book for client</button>
-              <button className="btn sm block" onClick={() => send('Here is your secure payment link: rjv.ng/pay/' + Math.random().toString(36).slice(2, 8))}><Link2 size={15} />Send payment link</button>
               <button className="btn sm block" onClick={() => nav(`/clients?id=${client.id}`)}><UserRound size={15} />Open profile</button>
             </div>
           </aside>

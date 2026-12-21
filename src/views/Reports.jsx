@@ -6,7 +6,7 @@ import { Badge, BarChart, HBars, Locked, Modal, Seg, Stat } from '../components/
 import { addDays, fmtDate, naira, pct, sum } from '../lib/format';
 import { computeKpis, revenueByDay, saleRetail, saleService } from '../lib/selectors';
 import { can, canEdit } from '../lib/permissions';
-import { commissionFor } from './Staff';
+import { commissionBetween } from '../lib/sales';
 import { METHODS } from './FrontDesk';
 import { SOURCES } from '../components/booking';
 
@@ -28,13 +28,17 @@ export default function Reports() {
   sales.forEach((s) => s.items.filter((i) => i.kind === 'service').forEach((i) => { const c = L.service[i.refId]?.category ?? 'Other'; byCat[c] = (byCat[c] || 0) + i.price * i.qty; }));
   const byMethod = {};
   sales.forEach((s) => s.payments.forEach((p) => { byMethod[METHODS[p.method]] = (byMethod[METHODS[p.method]] || 0) + p.amount; }));
-  const byTherapist = state.staff.filter((s) => s.role === 'therapist').map((t) => ({ label: t.name, value: commissionFor(state, t.id, from, to).serviceRev }));
+  // The same lines staff are paid on (Commissions), so the two always agree.
+  const comm = commissionBetween(state, from, to);
+  const treated = {};
+  for (const l of comm) if (l.type === 'performed' || l.of === 'performed') treated[l.staffId] = (treated[l.staffId] || 0) + l.base;
+  const byTherapist = state.staff.filter((s) => s.role === 'therapist').map((t) => ({ label: t.name, value: treated[t.id] || 0 }));
   const byChannel = Object.entries(SOURCES).map(([key, label]) => ({ label, value: state.bookings.filter((b) => b.date >= from && b.date <= to && b.source === key && b.status === 'completed').length }));
   const products = {};
   sales.forEach((s) => s.items.filter((i) => i.kind === 'product').forEach((i) => { products[i.name] = (products[i.name] || 0) + i.price * i.qty; }));
 
   // Simple P&L
-  const commissions = sum(state.staff.filter((s) => s.role === 'therapist'), (t) => { const c = commissionFor(state, t.id, from, to); return c.service + c.retail; });
+  const commissions = Math.round(sum(comm.filter((l) => l.type !== 'tip'), (l) => l.amount));
   const cogs = sum(sales, (s) => sum(s.items.filter((i) => i.kind === 'product'), (i) => (L.product[i.refId]?.cost ?? 0) * i.qty));
   const backbar = (k.backbarPct / 100) * k.serviceRev;
   const expenses = sum(state.expenses.filter((e) => e.date >= from && e.date <= to), (e) => e.amount);
@@ -58,7 +62,7 @@ export default function Reports() {
 
   const exportCsv = () => {
     const rows = [['Date', 'Revenue', 'Services', 'Retail'], ...series.map((d) => [d.date, Math.round(d.revenue), Math.round(d.service), Math.round(d.retail)])];
-    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([rows.map((r) => r.join(',')).join('\n')], { type: 'text/csv' })); a.download = `daily-sales-${from}-to-${to}.csv`; a.click();
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([rows.map((r) => r.join(',')).join('\n')], { type: 'text/csv' })); a.download = `daily-sales-${from}-to-${to}.csv`; a.click(); window.dispatchEvent(new CustomEvent('esb:file', { detail: a.download }));
   };
 
   return (

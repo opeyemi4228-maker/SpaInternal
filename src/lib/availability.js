@@ -1,4 +1,6 @@
 import { OPEN, CLOSE } from './clock.js';
+import { certificationGap } from './sales.js';
+import { consentFormFor, validConsent, CONSENT_FORMS, equipmentClashes } from './crm.js';
 
 /** Statuses that occupy a therapist/room on the calendar. */
 export const ACTIVE = ['pending', 'booked', 'confirmed', 'checked_in', 'in_treatment', 'completed'];
@@ -72,6 +74,12 @@ export function therapistMinutes(state, staffId, date, ignoreId) {
     .reduce((a, b) => a + b.duration, 0);
 }
 
+/** Why this person may not perform this service on this date (missing or lapsed certificate), or null. */
+export function certBlock(state, staff, serviceId, date) {
+  const proc = (state.procedures || []).find((x) => x.serviceId === serviceId && x.status === 'active');
+  return certificationGap(staff, proc, date);
+}
+
 /** Full validation of a proposed booking. Returns { ok, errors[], warnings[] } */
 export function validate(state, p) {
   const errors = [];
@@ -87,6 +95,8 @@ export function validate(state, p) {
   const end = p.start + svc.duration;
   if (p.start < OPEN || end > CLOSE) errors.push('Outside business hours (9:00 am – 9:00 pm).');
   if (!staff.skills.includes(svc.skill)) errors.push(`${staff.name.split(' ')[0]} is not qualified for ${svc.category}.`);
+  const cert = certBlock(state, staff, svc.id, p.date);
+  if (cert) errors.push(`${staff.name.split(' ')[0]}: ${cert}. Choose someone certified.`);
   if (!svc.roomTypes.includes(room.type)) errors.push(`${room.name} is not suitable for this service.`);
   if (room.status === 'out_of_order') errors.push(`${room.name} is out of order.`);
   const shift = shiftFor(state, staff.id, p.date);
@@ -100,6 +110,9 @@ export function validate(state, p) {
       errors.push(`${who} is busy (${c.booking.ref}) including the ${c.booking.buffer}-min clean-up buffer.`);
     }
   }
+  for (const e of equipmentClashes(state, { serviceId: svc.id, date: p.date, start: p.start, duration: svc.duration, buffer: svc.buffer, ignoreId: p.ignoreId })) {
+    errors.push(e.outOfOrder ? `${e.equipment.name} is out of order.` : `${e.equipment.name} is in use then (${e.bookings.map((b) => b.ref).join(', ')}).`);
+  }
   if (svc.skill === 'massage' || svc.skill === 'body') {
     const used = therapistMinutes(state, staff.id, p.date, p.ignoreId) + svc.duration;
     if (used > state.settings.maxTreatmentMins) warnings.push(`This takes ${staff.name.split(' ')[0]} to ${(used / 60).toFixed(1)} treatment hours (limit ${state.settings.maxTreatmentMins / 60}h).`);
@@ -109,6 +122,8 @@ export function validate(state, p) {
     const hit = svc.contraindications.filter((x) => client.conditions?.includes(x));
     if (hit.length) warnings.push(`Contraindication: client reported ${hit.join(', ')}. Therapist must review before treatment.`);
   }
+  const form = consentFormFor(svc);
+  if (client && form && !validConsent(state, client.id, form, p.date)) warnings.push(`No signed ${CONSENT_FORMS[form].toLowerCase()} on file. It must be signed before treatment starts.`);
   return { ok: errors.length === 0, errors: [...new Set(errors)], warnings };
 }
 
@@ -120,7 +135,7 @@ export function findSlots(state, { serviceId, date, staffId = null, ignoreId, mi
   const svc = state.services.find((s) => s.id === serviceId);
   if (!svc) return [];
   const therapists = state.staff.filter(
-    (s) => s.role === 'therapist' && s.active && s.skills.includes(svc.skill) && (!staffId || s.id === staffId),
+    (s) => s.role === 'therapist' && s.active && s.skills.includes(svc.skill) && (!staffId || s.id === staffId) && !certBlock(state, s, serviceId, date),
   );
   const rooms = state.rooms.filter((r) => svc.roomTypes.includes(r.type) && r.status !== 'out_of_order');
   const out = [];
@@ -129,6 +144,7 @@ export function findSlots(state, { serviceId, date, staffId = null, ignoreId, mi
       const sh = shiftFor(state, th.id, date);
       if (!sh || t < sh.start || t + svc.duration > sh.end) continue;
       if (clashes(state, { staffId: th.id, date, start: t, duration: svc.duration, buffer: svc.buffer, ignoreId }).length) continue;
+      if (equipmentClashes(state, { serviceId, date, start: t, duration: svc.duration, buffer: svc.buffer, ignoreId }).length) break;
       const room = rooms.find((r) => !clashes(state, { roomId: r.id, date, start: t, duration: svc.duration, buffer: svc.buffer, ignoreId }).length);
       if (room) {
         out.push({ start: t, staffId: th.id, roomId: room.id });

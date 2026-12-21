@@ -11,7 +11,7 @@ const at = (date, h = 9, m = 0) => new Date(`${date}T${String(h).padStart(2, '0'
 const SAMPLE = [
   ['steam', 'st_funmi', 'st_sade', 'Deep-clean the steam room and log the temperature', 0, '18:00', 'high', 'br_spa', 'doing',
     { repeat: 'weekly', made: -6, desc: 'Weekly deep clean. Wipe benches with the approved disinfectant, descale the generator outlet and log the temperature after it reheats.', steps: [['Drain and descale the generator outlet', true], ['Scrub benches and walls', false], ['Replace the aroma cartridge', false], ['Log temperature after 30 minutes', false]] }],
-  ['report', 'st_adaeze', 'st_funmi', 'December sales report for all five branches', 2, null, 'high', null, 'todo',
+  ['report', 'st_adaeze', 'st_funmi', 'December sales report for every branch', 2, null, 'high', null, 'todo',
     { made: -3, desc: 'One page per branch: revenue against November, top services and products, and anything that needs my decision.', steps: [['Derma Aesthetics', false], ['Skincare Kitchen', false], ['Rejuvenating Spa', false], ['Skin Institute fees', false], ['Dental Clinic set-up costs', false]] }],
   ['ivstock', 'st_funmi', 'st_emeka', 'Count Derma stock and reorder IV drip supplies', -1, null, 'urgent', 'br_derma', 'doing',
     { made: -5, desc: 'We have three IV glow bookings on Friday. Make sure we are not short.', steps: [['Count IV kits and cannulas', true], ['Check expiry dates', true], ['Send the order to MedLine Pharma', false]], log: [[-1, 'st_emeka', 'comment', 'Counted. Waiting for the price list from MedLine before I order.']] }],

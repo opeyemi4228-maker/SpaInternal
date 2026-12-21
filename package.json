@@ -3,13 +3,16 @@
   "private": true,
   "version": "1.0.0",
   "type": "module",
-  "description": "Rejuvenating Spa — Spa Operations Platform (System 1): Next.js web app on a Node.js + Express API",
+  "description": "ESB Brand internal platform: desktop software and web app, online and offline",
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
     "build-and-start": "next build && next start",
-    "reset-db": "node -e \"require('fs').rmSync('data',{recursive:true,force:true});console.log('Database removed; it will be re-created with sample data on next start.')\""
+    "reset-db": "node -e \"require('fs').rmSync('data',{recursive:true,force:true});console.log('Database removed; it will be re-created with sample data on next start.')\"",
+    "desktop": "node desktop/build.mjs && electron .",
+    "desktop:mac": "node desktop/build.mjs && electron-builder --mac",
+    "desktop:win": "node desktop/build.mjs && electron-builder --win"
   },
   "dependencies": {
     "@fontsource-variable/montserrat": "^5.3.1",
@@ -21,5 +24,81 @@
   },
   "engines": {
     "node": ">=22.13"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  },
+  "main": "desktop/main.cjs",
+  "productName": "ESB Brand",
+  "author": "ESB Brand",
+  "build": {
+    "appId": "ng.esbbrand.internal",
+    "productName": "ESB Brand",
+    "directories": {
+      "output": "dist",
+      "buildResources": "desktop"
+    },
+    "files": [
+      "desktop/*.cjs",
+      "desktop/setup.*",
+      "desktop/icon.png",
+      "package.json",
+      "!node_modules/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": ".next-desktop/standalone",
+        "to": "server",
+        "filter": [
+          "**/*",
+          ".next-desktop/**/*"
+        ]
+      },
+      {
+        "from": ".next-desktop/standalone/node_modules",
+        "to": "server/node_modules",
+        "filter": [
+          "**/*",
+          "!@img/**",
+          "!sharp/**"
+        ]
+      }
+    ],
+    "mac": {
+      "category": "public.app-category.business",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false,
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ],
+      "icon": "desktop/icon.png"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "desktop/icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "shortcutName": "ESB Brand"
+    },
+    "artifactName": "ESB-Brand-${version}-${os}-${arch}.${ext}",
+    "npmRebuild": false
   }
 }

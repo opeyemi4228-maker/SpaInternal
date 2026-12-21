@@ -28,10 +28,15 @@ export function NavLink({ to, end, className, children, ...rest }) {
   );
 }
 
+/** Tabs, filters and drawers only change the part after "?": do that here, at once, without asking the server. */
+const sameScreen = (to) => new URL(to, window.location.href).pathname === window.location.pathname;
+const moveHere = (to, replace) => window.history[replace ? 'replaceState' : 'pushState'](null, '', to);
+
 export function useNavigate() {
   const router = useRouter();
   return useCallback((to, opts = {}) => {
     if (typeof to === 'number') return to < 0 ? router.back() : router.forward();
+    if (sameScreen(to)) return moveHere(to, opts.replace);
     return opts.replace ? router.replace(to, { scroll: false }) : router.push(to, { scroll: !to.startsWith('?') });
   }, [router]);
 }
@@ -51,7 +56,6 @@ export function useLocation() {
 
 /** [params, setParams] — setParams takes an object, a URLSearchParams, a string or an updater. */
 export function useSearchParams() {
-  const router = useRouter();
   const pathname = usePathname();
   const current = useNextSearchParams();
   const params = useMemo(() => new URLSearchParams(current.toString()), [current]);
@@ -59,8 +63,18 @@ export function useSearchParams() {
     const value = typeof next === 'function' ? next(new URLSearchParams(params)) : next;
     const qs = new URLSearchParams(value ?? {}).toString();
     const url = qs ? `${pathname}?${qs}` : pathname;
-    if (opts.replace) router.replace(url, { scroll: false });
-    else router.push(url, { scroll: false });
-  }, [router, pathname, params]);
+    moveHere(url, opts.replace);
+  }, [pathname, params]);
   return [params, setParams];
+}
+
+/** Open a create form when the address says ?new=1 (the New menu links there), then tidy the address. */
+export function useNewParam(openForm) {
+  const [params, setParams] = useSearchParams();
+  const wanted = params.get('new') === '1';
+  useEffect(() => {
+    if (!wanted) return;
+    openForm();
+    setParams((p) => { p.delete('new'); return p; }, { replace: true });
+  }, [wanted]); // eslint-disable-line react-hooks/exhaustive-deps
 }

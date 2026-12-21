@@ -19,6 +19,18 @@ const DEPT = { owner: 'Management', manager: 'Operations', frontdesk: 'Operation
 export const DEPARTMENTS = ['Management', 'Sales & Client Relations', 'Clinical', 'Operations', 'Marketing & Digital', 'Finance', 'Human Resources', 'Procurement & Stores', 'Customer Experience', 'Training & Academy'];
 export const EMPLOYMENT_TYPES = ['Full-time', 'Part-time', 'Contract', 'Intern', 'NYSC'];
 
+/** A new employee's HR record (§11.4), so documents, probation and reporting lines work from day one. */
+export function hrRecord(s, st, today) {
+  const manager = s.staff.find((x) => x.role === 'manager')?.id ?? null;
+  const owner = s.staff.find((x) => x.role === 'owner')?.id ?? null;
+  return {
+    department: DEPT[st.role] ?? 'Operations', branchId: (st.skills || []).includes('iv') ? 'br_derma' : 'br_spa',
+    managerId: st.role === 'owner' ? null : ['manager', 'hr', 'accountant'].includes(st.role) ? owner : manager,
+    type: 'Full-time', startDate: st.joined ?? today, probationEnd: addDays(st.joined ?? today, 90),
+    status: 'active', emergency: { name: '', phone: '' }, documents: [], grade: st.level ?? '',
+  };
+}
+
 export function migrateEsb2(s, { today, demo = true, staffSecret } = {}) {
   let changed = false;
   for (const c of COLLECTIONS) if (!Array.isArray(s[c])) { s[c] = []; changed = true; }
@@ -32,16 +44,10 @@ export function migrateEsb2(s, { today, demo = true, staffSecret } = {}) {
   }
 
   // Every employee gets an HR record (§11.4)
-  const manager = s.staff.find((x) => x.role === 'manager')?.id ?? null;
   const owner = s.staff.find((x) => x.role === 'owner')?.id ?? null;
   for (const st of s.staff) {
     if (st.hr) continue;
-    st.hr = {
-      department: DEPT[st.role] ?? 'Operations', branchId: (st.skills || []).includes('iv') ? 'br_derma' : 'br_spa',
-      managerId: st.role === 'owner' ? null : st.role === 'manager' || st.role === 'hr' || st.role === 'accountant' ? owner : manager,
-      type: 'Full-time', startDate: st.joined ?? today, probationEnd: st.joined ? addDays(st.joined, 90) : addDays(today, 90),
-      status: 'active', emergency: { name: '', phone: '' }, documents: [], grade: st.level ?? '',
-    };
+    st.hr = hrRecord(s, st, today);
     // Probation that ended before this record existed counts as passed.
     if (st.hr.probationEnd < today) st.hr.confirmedOn = st.hr.probationEnd;
     changed = true;

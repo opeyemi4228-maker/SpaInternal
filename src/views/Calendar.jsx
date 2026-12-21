@@ -9,6 +9,7 @@ import { STATUS, ACTIVE, shiftRecord } from '../lib/availability';
 import { OPEN, CLOSE } from '../lib/clock';
 import { addDays, fmtDate, fmtTime, fmtTimeShort, relDay, sum } from '../lib/format';
 import { access, can } from '../lib/permissions';
+import { hello, useWhatsApp } from '../lib/whatsapp';
 
 const SLOT = 18; // px per 15 minutes
 const TIME_W = 64;
@@ -58,6 +59,7 @@ export default function Calendar() {
   const colW = view === 'rooms' ? 150 : 180;
   const offCount = state.staff.filter((s) => s.role === 'therapist' && shiftRecord(state, s.id, date).type !== 'work').length;
 
+  const { offer } = useWhatsApp();
   const onDrop = async (col, slotIdx) => {
     const b = state.bookings.find((x) => x.id === dragId);
     setDragId(null); setDropCell(null);
@@ -70,7 +72,7 @@ export default function Calendar() {
     }
     const res = await run('booking.reschedule', { id: b.id, patch });
     if (res.abort) toast(`Can’t move: ${res.error}`, 'error');
-    else toast(`${b.ref} moved to ${fmtTime(start)}${col.kind === 'staff' && col.id !== b.staffId ? ` with ${col.title.split(' ')[0]}` : ''} · client notified`);
+    else offer(`${b.ref} moved to ${fmtTime(start)}${col.kind === 'staff' && col.id !== b.staffId ? ` with ${col.title.split(' ')[0]}` : ''}`, L.client[b.clientId], hello(L.client[b.clientId], `your ${L.service[b.serviceId].name} has moved to ${fmtTime(start)} on ${fmtDate(date)}. Please reply if that doesn’t suit you.`), { bookingId: b.id });
   };
 
   return (
@@ -251,6 +253,7 @@ function WeekView({ date, onPick }) {
 }
 
 function WaitlistModal({ onClose, onBook }) {
+  const { write } = useWhatsApp();
   const { state, run, toast, now } = useStore();
   const L = useLookups();
   const [adding, setAdding] = useState(false);
@@ -261,7 +264,7 @@ function WaitlistModal({ onClose, onBook }) {
     if (msg) toast(msg);
   };
   return (
-    <Modal title="Waitlist" sub="When a slot opens, waitlisted clients are notified in order; first to confirm gets it." onClose={onClose}>
+    <Modal title="Waitlist" sub="When a booking is cancelled, the next person here is marked “Slot open”. Message them, then book." onClose={onClose}>
       <div className="list">
         {list.map((w, i) => (
           <div key={w.id} className="list-item" style={{ paddingLeft: 0, paddingRight: 0 }}>
@@ -270,8 +273,8 @@ function WaitlistModal({ onClose, onBook }) {
               <div className="small strong">{L.client[w.clientId].name}</div>
               <div className="xs muted">{L.service[w.serviceId].name} · {relDay(w.date, now.today)} · {w.window}</div>
             </div>
-            {w.status === 'notified' && <Badge tone="info">Notified</Badge>}
-            <button className="btn xs" onClick={() => set(w, 'notified', `${L.client[w.clientId].name.split(' ')[0]} notified on WhatsApp`)}>Notify</button>
+            {w.slotOpen != null && <Badge tone="good">Slot open {fmtTime(w.slotOpen)}</Badge>}{w.status === 'notified' && <Badge tone="info">Messaged</Badge>}
+            <button className="btn xs" onClick={() => { const c = L.client[w.clientId]; if (write(c, hello(c, `a time has opened for ${L.service[w.serviceId].name} on ${fmtDate(w.date)}${w.slotOpen != null ? ` at ${fmtTime(w.slotOpen)}` : ''}. Would you like it? Reply yes and we’ll book you in.`))) set(w, 'notified'); }}>Message</button>
             <button className="btn xs primary" onClick={() => onBook(w)}>Book</button>
             <button className="btn xs ghost icon" aria-label="Remove from waitlist" title="Remove" onClick={() => set(w, 'removed', 'Removed from the waitlist')}><Trash2 size={13} /></button>
           </div>

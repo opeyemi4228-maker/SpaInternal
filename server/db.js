@@ -69,7 +69,7 @@ async function openPostgres(url) {
       for (const k of keys) await q`DELETE FROM entities WHERE coll = ${k.coll} AND id = ${k.id}`;
     },
     async meta(key, data) { await q`INSERT INTO meta (key, data) VALUES (${key}, ${data}) ON CONFLICT (key) DO UPDATE SET data = excluded.data`; },
-    async clearAll() { await q`DELETE FROM entities`; await q`DELETE FROM meta`; await q`DELETE FROM changes`; },
+    async clearAll() { await q`DELETE FROM entities`; await q`DELETE FROM meta`; await q`DELETE FROM changes`; await q`DELETE FROM files`; },
     async setHead(rev, lo, hi) {
       await q`INSERT INTO head (id, rev, lo, hi) VALUES (1, ${rev}, ${lo}, ${hi}) ON CONFLICT (id) DO UPDATE SET rev = excluded.rev, lo = excluded.lo, hi = excluded.hi`;
     },
@@ -94,6 +94,7 @@ async function openPostgres(url) {
           CREATE INDEX IF NOT EXISTS sessions_staff ON sessions (staff_id);
           CREATE TABLE IF NOT EXISTS hits (key TEXT NOT NULL, ts BIGINT NOT NULL);
           CREATE INDEX IF NOT EXISTS hits_key ON hits (key, ts);
+          CREATE TABLE IF NOT EXISTS files (id TEXT PRIMARY KEY, data TEXT NOT NULL);
         `);
       });
     },
@@ -112,6 +113,12 @@ async function openPostgres(url) {
       },
       async staffWithSessions() { return (await sql`SELECT DISTINCT staff_id FROM sessions`).map((r) => r.staff_id); },
       async purge(now) { await sql`DELETE FROM sessions WHERE expires < ${now}`; },
+    },
+    // Client photos (JPEG, base64). Kept apart from the shared data so they only travel when someone allowed opens one.
+    files: {
+      async put(id, data) { await sql`INSERT INTO files (id, data) VALUES (${id}, ${data})`; },
+      async get(id) { const [r] = await sql`SELECT data FROM files WHERE id = ${id}`; return r?.data ?? null; },
+      async del(id) { await sql`DELETE FROM files WHERE id = ${id}`; },
     },
     hits: {
       async count(key, since) { const [r] = await sql`SELECT count(*)::int AS n FROM hits WHERE key = ${key} AND ts > ${since}`; return r.n; },
@@ -145,6 +152,7 @@ async function openSqlite(file) {
     CREATE INDEX IF NOT EXISTS sessions_staff ON sessions (staff_id);
     CREATE TABLE IF NOT EXISTS hits (key TEXT NOT NULL, ts INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS hits_key ON hits (key, ts);
+    CREATE TABLE IF NOT EXISTS files (id TEXT PRIMARY KEY, data TEXT NOT NULL);
   `);
   // Databases from the old Express server have entities and meta but no head row yet.
   const hasHead = d.prepare('SELECT 1 FROM head WHERE id = 1').get();
@@ -176,7 +184,7 @@ async function openSqlite(file) {
     async upsertMany(rows) { for (const r of rows) q.upsert.run(r.coll, r.id, r.seq, r.data); },
     async delMany(keys) { for (const k of keys) q.del.run(k.coll, k.id); },
     async meta(key, data) { q.setMeta.run(key, data); },
-    async clearAll() { d.exec('DELETE FROM entities; DELETE FROM meta; DELETE FROM changes;'); },
+    async clearAll() { d.exec('DELETE FROM entities; DELETE FROM meta; DELETE FROM changes; DELETE FROM files;'); },
     async setHead(rev, lo, hi) { q.setHead.run(rev, lo, hi); },
     async addChange(rev, opsJson) { q.addChange.run(rev, opsJson); if (rev % 100 === 0) q.prune.run(rev - KEEP_CHANGES); },
   };
@@ -214,6 +222,11 @@ async function openSqlite(file) {
       async delStaff(staffId, exceptHash) { if (exceptHash) s.delStaffExcept.run(staffId, exceptHash); else s.delStaff.run(staffId); },
       async staffWithSessions() { return s.staff.all().map((r) => r.staff_id); },
       async purge(now) { s.purge.run(now); },
+    },
+    files: {
+      async put(id, data) { d.prepare('INSERT INTO files (id, data) VALUES (?, ?)').run(id, data); },
+      async get(id) { return d.prepare('SELECT data FROM files WHERE id = ?').get(id)?.data ?? null; },
+      async del(id) { d.prepare('DELETE FROM files WHERE id = ?').run(id); },
     },
     hits: {
       async count(key, since) { return Number(s.hitCount.get(key, since).n); },

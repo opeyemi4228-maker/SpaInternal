@@ -9,6 +9,7 @@ import { Badge, Drawer, Modal, Person, StatusBadge } from './ui';
 import { NEXT, STATUS, clashes, findSlots, freeRoomsAt, shiftFor, validate } from '../lib/availability';
 import { addDays, fmtDate, fmtDateLong, fmtDuration, fmtTime, naira, relDay } from '../lib/format';
 import { access, can } from '../lib/permissions';
+import { hello, useWhatsApp } from '../lib/whatsapp';
 
 export const SOURCES = { frontdesk: 'Front desk', phone: 'Phone', walkin: 'Walk-in', website: 'Website', whatsapp: 'WhatsApp', corporate: 'Corporate' };
 
@@ -41,6 +42,7 @@ export function daysToBirthday(mmdd, today) {
    New booking
    ====================================================================== */
 export function NewBookingModal({ initial = {}, onClose, onCreated }) {
+  const { offer } = useWhatsApp();
   const { state, run, toast, now } = useStore();
   const L = useLookups();
   const [clientId, setClientId] = useState(initial.clientId ?? '');
@@ -104,8 +106,10 @@ export function NewBookingModal({ initial = {}, onClose, onCreated }) {
     const res = await run('booking.create', { clientId, serviceId, staffId: effStaff, roomId: effRoom, date, start, addOns, source, notes, depositRequested: deposit || mustPrepay });
     setBusy(false);
     if (res.abort) return setErrors(res.errors ?? [res.error]);
-    toast(`${res.booking.ref} booked · confirmation sent on WhatsApp`);
-    if (deposit || mustPrepay) toast(`Payment link sent · ${naira(res.booking.deposit)} · slot held ${state.settings.holdMins} min`);
+    const who = L.client[clientId], due = deposit || mustPrepay;
+    if (who) offer(due ? `${res.booking.ref} held for ${state.settings.holdMins} min until ${naira(res.booking.deposit)} is paid` : `${res.booking.ref} booked`, who,
+      hello(who, due ? `your ${svc.name} on ${fmtDate(date)} at ${fmtTime(start)} is held for ${state.settings.holdMins} minutes. Please pay ${naira(res.booking.deposit)} to confirm it.` : `your ${svc.name} is booked for ${fmtDate(date)} at ${fmtTime(start)}. We look forward to seeing you.${who.intake ? '' : ' Please come 10 minutes early to fill in your health form.'}`), { bookingId: res.booking.id });
+    else toast(`${res.booking.ref} booked`);
     onCreated?.(res.booking); onClose();
   };
 
@@ -188,7 +192,7 @@ export function NewBookingModal({ initial = {}, onClose, onCreated }) {
         </div>
         <label className="check full">
           <input type="checkbox" checked={deposit || mustPrepay} disabled={mustPrepay} onChange={(e) => setDeposit(e.target.checked)} />
-          <span>Send WhatsApp payment link for {mustPrepay ? 'full prepayment' : `${state.settings.depositPct}% deposit`}{svc ? ` (${naira(mustPrepay ? total : Math.round(total * state.settings.depositPct / 100))})` : ''}
+          <span>Hold the slot until they pay the {mustPrepay ? 'full prepayment' : `${state.settings.depositPct}% deposit`}{svc ? ` (${naira(mustPrepay ? total : Math.round(total * state.settings.depositPct / 100))})` : ''}
             {needsDeposit && !mustPrepay && <span className="badge warn" style={{ marginLeft: 8 }}>Recommended</span>}</span>
         </label>
       </div>
@@ -290,6 +294,7 @@ export function BookingDrawer({ id, onClose }) {
   const L = useLookups();
   const nav = useNavigate();
   const b = state.bookings.find((x) => x.id === id);
+  const { write, offer } = useWhatsApp();
   const [mode, setMode] = useState(null); // reschedule | cancel | complete
   if (!b) return null;
   const client = L.client[b.clientId];
@@ -307,7 +312,7 @@ export function BookingDrawer({ id, onClose }) {
     if (out.abort) { toast(out.error, 'error'); return false; }
     toast(`${b.ref} → ${STATUS[status].label}`);
     if (out?.lowStock?.length) toast(`Low stock after deduction: ${out.lowStock.join(', ')}`, 'error');
-    if (out?.waitlisted) toast(`Slot reopened · ${out.waitlisted} on the waitlist notified`);
+    if (out?.waitlisted) offer(`Slot open again. ${out.waitlisted} is next on the waitlist.`, L.client[out.waitlistedId], hello(L.client[out.waitlistedId], `a time has opened for ${svc.name} on ${fmtDate(b.date)} at ${fmtTime(b.start)}. Would you like it?`));
     return true;
   };
 
@@ -336,7 +341,7 @@ export function BookingDrawer({ id, onClose }) {
         <div className={`callout ${late >= state.settings.noShowAfterMins ? 'critical' : 'warn'}`} style={{ marginBottom: 14 }}>
           <AlertTriangle size={16} />
           <div style={{ flex: 1 }}>Client is {late} min late.{late >= state.settings.noShowAfterMins && ' Policy allows marking a no-show; the deposit is forfeited.'}</div>
-          {editable && <button className="btn xs" onClick={() => toast('Reminder sent on WhatsApp')}><Send size={12} />Nudge</button>}
+          {editable && <button className="btn xs" onClick={() => write(client, hello(client, `we’re expecting you for your ${svc.name} at ${fmtTime(b.start)}. Are you on your way?`), { bookingId: b.id })}><Send size={12} />Nudge</button>}
           {editable && late >= state.settings.noShowAfterMins && <button className="btn xs danger" onClick={() => go('no_show')}>No-show</button>}
         </div>
       )}
@@ -370,8 +375,8 @@ export function BookingDrawer({ id, onClose }) {
       {editable && mode == null && !['completed', 'cancelled', 'no_show', 'in_treatment'].includes(b.status) && (
         <div className="row mt-16 wrap">
           <button className="btn sm" onClick={() => setMode('reschedule')}><CalendarClock size={15} />Reschedule / reassign</button>
-          <button className="btn sm" onClick={() => toast(`Reminder sent to ${client.name.split(' ')[0]} on WhatsApp`)}><MessageCircle size={15} />Send reminder</button>
-          {!client.intake && <button className="btn sm" onClick={() => toast('Intake form link sent')}><ClipboardCheck size={15} />Send intake form</button>}
+          <button className="btn sm" onClick={() => write(client, hello(client, `a reminder of your ${svc.name} on ${fmtDate(b.date)} at ${fmtTime(b.start)}. See you soon!`), { bookingId: b.id })}><MessageCircle size={15} />Send reminder</button>
+          {!client.intake && <button className="btn sm" onClick={() => write(client, hello(client, `before your ${svc.name}, please tell us about any health conditions, allergies or medicines you take, and whether you’re pregnant.`), { bookingId: b.id })}><ClipboardCheck size={15} />Ask health questions</button>}
           <button className="btn sm danger" onClick={() => setMode('cancel')}><X size={15} />Cancel</button>
         </div>
       )}
@@ -383,17 +388,17 @@ export function BookingDrawer({ id, onClose }) {
       <div className="section-title">Timeline</div>
       <div className="timeline">
         <div className="timeline-item"><span className="timeline-dot" /><div className="small"><b>Created</b> via {SOURCES[b.source]}<div className="muted xs">{new Date(b.createdAt).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' })}</div></div></div>
-        <div className="timeline-item"><span className="timeline-dot" /><div className="small"><b>Confirmation</b> sent on WhatsApp{!client.intake && ' with intake form link'}</div></div>
-        {b.status !== 'pending' && <div className="timeline-item"><span className="timeline-dot" /><div className="small"><b>Reminders</b> scheduled 24 h and 2 h before</div></div>}
+        {(state.messageLog || []).filter((m) => m.bookingId === b.id).reverse().map((m) => <div key={m.id} className="timeline-item"><span className="timeline-dot" /><div className="small"><b>WhatsApp opened</b> by {L.staff[m.by]?.name.split(' ')[0] ?? 'staff'}: “{m.text}”</div></div>)}
         {b.checkedInAt && <div className="timeline-item"><span className="timeline-dot" /><div className="small"><b>Checked in</b> at {new Date(b.checkedInAt).toLocaleTimeString('en-GB', { timeStyle: 'short' })}</div></div>}
         {b.completedAt && <div className="timeline-item"><span className="timeline-dot" /><div className="small"><b>Completed</b> · back-bar stock deducted · commission credited</div></div>}
-        {b.checkedOut && <div className="timeline-item"><span className="timeline-dot" /><div className="small"><b>Checked out</b> · receipt sent</div></div>}
+        {b.checkedOut && <div className="timeline-item"><span className="timeline-dot" /><div className="small"><b>Checked out</b> · paid</div></div>}
       </div>
     </Drawer>
   );
 }
 
 function Reschedule({ b, onDone }) {
+  const { offer } = useWhatsApp();
   const { state, run, toast, now } = useStore();
   const L = useLookups();
   const [date, setDate] = useState(b.date);
@@ -404,7 +409,7 @@ function Reschedule({ b, onDone }) {
   const pick = async (slot) => {
     const res = await run('booking.reschedule', { id: b.id, patch: { date, start: slot.start, staffId: slot.staffId, roomId: b.staffId === slot.staffId && date === b.date && !clashes(state, { roomId: b.roomId, date, start: slot.start, duration: b.duration, buffer: b.buffer, ignoreId: b.id }).length ? b.roomId : slot.roomId } });
     if (res.abort) return toast(res.error, 'error');
-    toast(`Moved to ${fmtDate(date)} ${fmtTime(slot.start)} · client notified`);
+    offer(`Moved to ${fmtDate(date)} ${fmtTime(slot.start)}`, L.client[b.clientId], hello(L.client[b.clientId], `your ${svc.name} has moved to ${fmtDate(date)} at ${fmtTime(slot.start)}. Please reply if that doesn’t suit you.`), { bookingId: b.id });
     onDone();
   };
   return (
@@ -439,7 +444,7 @@ function CancelBox({ b, onCancel, onBack }) {
         {b.depositPaid > 0 && free && <div className="field"><label>Deposit</label><select className="select sm" value={choice} onChange={(e) => setChoice(e.target.value)}><option value="credit">Keep as credit</option><option value="refunded">Refund</option></select></div>}
       </div>
       <div className="row mt-12"><button className="btn sm danger solid" onClick={() => onCancel({ reason, refundChoice: choice })}>Cancel booking</button><button className="btn sm ghost" onClick={onBack}>Keep booking</button></div>
-      <div className="hint mt-8">The slot reopens and the first matching waitlisted client is notified.</div>
+      <div className="hint mt-8">The slot opens again. If someone is waiting for it, you’ll be able to message them.</div>
     </div>
   );
 }

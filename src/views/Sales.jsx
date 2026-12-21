@@ -1,14 +1,15 @@
 'use client';
 import { useMemo, useState } from 'react';
-import { ArrowRight, CalendarClock, Check, History, MessageCircle, Phone, Shuffle, Target, UserPlus, Users, Wallet } from 'lucide-react';
-import { useSearchParams, Link } from '../lib/router';
+import { ArrowRight, CalendarClock, Check, History, MessageCircle, Phone, Shuffle, Target, UserPlus, Users, Wallet, Gift } from 'lucide-react';
+import { useNewParam, useSearchParams, Link } from '../lib/router';
+import CrmHero from '../components/CrmHero';
 import { useStore, useLookups } from '../store/store';
 import { Avatar, Drawer, Locked, Modal, Tabs } from '../components/ui';
 import { KpiCard } from '../components/dash';
 import { Bar, Pills, SearchBox } from '../components/commerce';
 import { addDays, diffDays, fmtDate, fmtDateTime, naira, num } from '../lib/format';
 import { access, can } from '../lib/permissions';
-import { LEAD_STAGES, LEAD_SOURCES, LOST_REASONS, OPEN_STAGES, commissionLines, sellers, summarise, targetFor } from '../lib/sales';
+import { activeOwner, LEAD_STAGES, LEAD_SOURCES, LOST_REASONS, OPEN_STAGES, commissionLines, sellers, summarise, targetFor } from '../lib/sales';
 
 const first = (n = '') => n.split(' ')[0];
 const stageOf = (id) => LEAD_STAGES.find((x) => x.id === id) ?? LEAD_STAGES[0];
@@ -18,6 +19,7 @@ export default function Sales() {
   const { state, role, user, now } = useStore();
   const [params, setParams] = useSearchParams();
   const [leadForm, setLeadForm] = useState(null);
+  useNewParam(() => { if (['full', 'own'].includes(access(role, 'leads'))) setLeadForm({}); });
   const full = can(role, 'ownership');
   const mineOnly = role === 'sales';
   const tab = params.get('tab') || 'pipeline';
@@ -34,8 +36,8 @@ export default function Sales() {
   const leads = (state.leads || []).filter((l) => !mineOnly || l.ownerId === user.id);
   const openLeads = leads.filter((l) => OPEN_STAGES.includes(l.stage));
   const due = openLeads.filter((l) => l.nextAction && l.nextAction.date <= now.today);
-  const book = state.clients.filter((c) => (mineOnly ? c.ownerId === user.id : c.ownerId));
-  const unassigned = state.clients.filter((c) => !c.ownerId && !c.limited);
+  const book = state.clients.filter((c) => (mineOnly ? c.ownerId === user.id : activeOwner(state, c)));
+  const unassigned = state.clients.filter((c) => !activeOwner(state, c) && !c.limited);
 
   const tabs = [
     { id: 'pipeline', label: 'Pipeline', count: openLeads.length },
@@ -45,13 +47,10 @@ export default function Sales() {
 
   return (
     <div className="cx">
-      <header className="cx-head">
-        <div>
-          <h1 className="cx-title">{mineOnly ? 'My sales' : 'Sales & clients'}</h1>
-          <p className="cx-lede">{mineOnly ? 'Your leads, your client book and how close you are to target.' : 'Every client has one advisor. Every lead is followed up. Every sale has a seller.'}</p>
-        </div>
-        {(access(role, 'leads') === 'full' || access(role, 'leads') === 'own') && <div className="cx-actions"><button className="btn primary" onClick={() => setLeadForm({})}><UserPlus size={16} />New lead</button></div>}
-      </header>
+      <CrmHero current="/sales" title={mineOnly ? 'My clients & sales' : 'Client Relationship Management'}
+        text={mineOnly ? 'Your leads, your client book and how close you are to target. Every client you bring in stays yours.' : 'One record per client across every ESB branch. Every client has an advisor, every lead is followed up, every sale has a seller.'}
+        pipelineSub={`${openLeads.length} open leads · ${due.length} follow-ups due`}
+        actions={(access(role, 'leads') === 'full' || access(role, 'leads') === 'own') && <button className="btn primary" onClick={() => setLeadForm({})}><UserPlus size={16} />New lead</button>} />
 
       <section className="dx-kpis tk-kpis" style={{ '--n': 4 }}>
         <KpiCard label={mineOnly ? 'Sold this month' : 'Team sales this month'} value={naira(sold, { compact: true })} sub={target ? `${Math.round((sold / target) * 100)}% of ${naira(target, { compact: true })} target` : 'no target set'} icon={Target} />

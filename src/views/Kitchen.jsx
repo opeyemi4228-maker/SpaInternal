@@ -2,7 +2,8 @@
 import { useMemo, useState } from 'react';
 import { CalendarClock, ChefHat, ClipboardList, FlaskConical, Pencil, Plus, Receipt, ShoppingBag, Wallet } from 'lucide-react';
 import { useStore, useLookups } from '../store/store';
-import { Locked, Modal } from '../components/ui';
+import { HBars, Locked, Modal } from '../components/ui';
+import { CONCERNS, salesByConcern } from '../lib/crm';
 import { KpiCard } from '../components/dash';
 import { Pills, SearchBox, Stepper, daysCover, productUsage } from '../components/commerce';
 import { branchSales } from '../lib/brand';
@@ -21,6 +22,8 @@ export default function Kitchen() {
   const [q, setQ] = useState('');
   const usage = useMemo(() => productUsage(state, now.today, 30), [state, now.today]);
   const sales = useMemo(() => branchSales(state, addDays(now.today, -30), addDays(now.today, -1)).byBranch.br_kitchen, [state, now.today]);
+  const [concernDays, setConcernDays] = useState(30);
+  const byConcern = useMemo(() => salesByConcern(state, addDays(now.today, -concernDays), now.today), [state, now.today, concernDays]);
   if (!can(role, 'production')) return <Locked what="the Skincare Kitchen" />;
   const editable = access(role, 'production') === 'full';
   const money = can(role, 'finance');
@@ -77,6 +80,7 @@ export default function Kitchen() {
                   <div className="cx-level-track" style={{ '--c': p.stock <= 0 ? 'var(--critical)' : low ? 'var(--warn)' : 'var(--sage-500)' }}><i style={{ width: `${(p.stock / max) * 100}%` }} /><em style={{ left: `${(p.reorder / max) * 100}%` }} /></div>
                 </div>
                 <div className="small" style={{ color: 'var(--ink-2)', lineHeight: 1.5 }}><span className="cx-muted">Formula · </span>{p.formula || 'Not written down yet'}</div>
+                {(p.concerns || []).length > 0 && <div className="row wrap" style={{ gap: 4 }}>{p.concerns.map((c, i) => <span key={c} className={`cx-tag ${i === 0 ? 'info' : ''}`} title={i === 0 ? 'Main concern (used in sales by concern)' : ''}>{c}</span>)}</div>}
               </div>
               <div className="cx-svc-foot">
                 {low ? <span className={`cx-tag ${p.stock <= 0 ? 'bad' : 'warn'}`}>{p.stock <= 0 ? 'Sold out · make now' : 'Running low'}</span> : <span className="cx-tag good">Stocked</span>}
@@ -90,6 +94,21 @@ export default function Kitchen() {
           );
         })}
       </div>
+
+      <section className="dx-card">
+        <div className="dx-card-head">
+          <div><div className="dx-title"><ShoppingBag size={16} />Sales by skin concern</div><div className="dx-sub">What clients buy our creams for. Each product counts under its main concern.</div></div>
+          <Pills label="Period" value={concernDays} onChange={setConcernDays} options={[{ value: 30, label: '30 days' }, { value: 90, label: '90 days' }, { value: 365, label: '12 months' }]} />
+        </div>
+        {byConcern.length ? (
+          <div className="grid g-2" style={{ gap: 24 }}>
+            <div><p className="cx-section-label">{money ? 'Sales' : 'Units sold'}</p><HBars rows={byConcern.map((r) => ({ label: r.concern, value: money ? Math.round(r.rev) : r.units }))} format={money ? (v) => naira(v, { compact: true }) : num} labelWidth={170} /></div>
+            <div><p className="cx-section-label">Best seller per concern</p>
+              <div className="cx-rows">{byConcern.map((r) => { const [id, n] = Object.entries(r.products).sort((a, b) => b[1] - a[1])[0]; return <div key={r.concern} className="cx-row"><div className="grow"><b>{r.concern}</b><small>{products.find((p) => p.id === id)?.name ?? '—'} · {num(n)} sold</small></div><b className="cx-num">{num(r.units)}</b></div>; })}</div>
+            </div>
+          </div>
+        ) : <p className="small muted">No Skincare Kitchen sales in this period.</p>}
+      </section>
 
       <section className="dx-card">
         <div className="dx-card-head"><div><div className="dx-title"><Receipt size={16} />Batch log</div><div className="dx-sub">Every batch made, with its expiry, for traceability</div></div><span className="cx-tag">{batches.length} batches</span></div>
@@ -161,18 +180,22 @@ function FormulaModal({ p, onClose }) {
   const { run, toast } = useStore();
   const [formula, setFormula] = useState(p.formula ?? '');
   const [batchSize, setBatchSize] = useState(p.batchSize || 20);
+  const [concerns, setConcerns] = useState(p.concerns || []);
+  const toggle = (c) => setConcerns(concerns.includes(c) ? concerns.filter((x) => x !== c) : [...concerns, c]);
   const save = async () => {
-    const r = await run('product.formula', { id: p.id, formula, batchSize });
+    const r = await run('product.formula', { id: p.id, formula, batchSize, concerns });
     if (r.abort) return toast(r.error, 'error');
     toast(`${p.name} formula saved`);
     onClose();
   };
   return (
-    <Modal size="sm" title={`Formula · ${p.name}`} sub="Key ingredients and the usual batch size." onClose={onClose}
+    <Modal size="sm" title={`Formula · ${p.name}`} sub="Key ingredients, the usual batch size and the skin concerns it treats." onClose={onClose}
       footer={<><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" onClick={save}>Save</button></>}>
       <div className="stack" style={{ gap: 14 }}>
         <div className="field"><label htmlFor="fm-f">Key ingredients</label><textarea id="fm-f" className="textarea" rows={4} value={formula} onChange={(e) => setFormula(e.target.value)} /></div>
         <div className="field"><label>Usual batch size</label><Stepper value={batchSize} onChange={setBatchSize} min={1} max={5000} edit label="batch size" /></div>
+        <div className="field"><label>Skin concerns it treats (the first one is the main one)</label>
+          <div className="quick">{CONCERNS.map((c) => <button key={c} type="button" className={`chip ${concerns.includes(c) ? 'on' : ''}`} aria-pressed={concerns.includes(c)} onClick={() => toggle(c)}>{concerns[0] === c ? `★ ${c}` : c}</button>)}</div></div>
       </div>
     </Modal>
   );

@@ -4,7 +4,8 @@ import {
   AlarmClock, CalendarClock, Check, CheckCircle2, Circle, CircleDashed, CornerUpLeft, Hourglass, ListChecks, ListTodo,
   MessageSquare, Pencil, Play, Plus, Repeat, Send, Trash2, UserCheck, Users, X,
 } from 'lucide-react';
-import { useSearchParams } from '../lib/router';
+import { useNewParam, useSearchParams } from '../lib/router';
+import StaffHero from '../components/StaffHero';
 import { useStore, useLookups } from '../store/store';
 import { Avatar, Drawer, Locked, Modal, Tabs } from '../components/ui';
 import { KpiCard } from '../components/dash';
@@ -26,6 +27,7 @@ export default function Tasks() {
   const { state, role, user, now } = useStore();
   const [params, setParams] = useSearchParams();
   const [form, setForm] = useState(null);
+  useNewParam(() => setForm({}));
   if (!can(role, 'tasks')) return <Locked what="tasks" />;
   const full = managesTasks(role);
   const tab = (full && params.get('tab')) || 'mine';
@@ -45,15 +47,8 @@ export default function Tasks() {
 
   return (
     <div className="cx">
-      <header className="cx-head">
-        <div>
-          <h1 className="cx-title">Tasks & deadlines</h1>
-          <p className="cx-lede">{full ? 'Give work to the team, set a deadline, and see it through to done.' : 'Your work, your deadlines, and your own to-dos.'}</p>
-        </div>
-        <div className="cx-actions">
-          <button className="btn primary" onClick={() => setForm({})}><Plus size={16} />{full ? 'New task' : 'Add a to-do'}</button>
-        </div>
-      </header>
+      <StaffHero current="/tasks" title="Tasks & deadlines" text={full ? 'Give work to the team, set a deadline, and see it through to done.' : 'Your work, your deadlines, and your own to-dos.'}
+        actions={<button className="btn primary" onClick={() => setForm({})}><Plus size={16} />{full ? 'New task' : 'Add a to-do'}</button>} />
 
       <section className="dx-kpis tk-kpis" style={{ '--n': 4 }}>
         <KpiCard label={full ? 'Open across the team' : 'Your open tasks'} value={num(live.length + (full ? waiting : scope.filter((t) => t.status === 'review').length))} sub={`${live.filter((t) => t.status === 'doing').length} in progress${full && waiting ? ` · ${waiting} to sign off` : ''}`} icon={ListTodo} />
@@ -463,7 +458,7 @@ function TaskForm({ task, preset, onClose }) {
 
   return (
     <Modal title={task ? 'Edit task' : full ? 'New task' : 'Add a to-do'} sub={task ? '' : full ? 'Give work to one person or several. Each person gets their own copy to finish.' : 'A to-do only you and your managers can see.'} onClose={onClose}
-      footer={<><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={!f.title.trim() || (full && !task && !f.assignees.length)} onClick={save}>{task ? 'Save' : forOthers || (full && !f.assignees.length) ? <><Send size={15} />Give task{f.assignees.length > 1 ? ` to ${f.assignees.length} people` : ''}</> : 'Add to-do'}</button></>}>
+      footer={<>{(!f.title.trim() || (full && !task && !f.assignees.length)) && <span className="small muted" style={{ marginRight: 'auto' }}>{!f.title.trim() ? 'Say what needs doing' : 'Choose who will do it'}</span>}<button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={!f.title.trim() || (full && !task && !f.assignees.length)} onClick={save}>{task ? 'Save' : forOthers || (full && !f.assignees.length) ? <><Send size={15} />Give task{f.assignees.length > 1 ? ` to ${f.assignees.length} people` : ''}</> : 'Add to-do'}</button></>}>
       <div className="form-grid">
         <div className="field full"><label htmlFor="tf-t">What needs doing?</label><input id="tf-t" className="input" value={f.title} onChange={set('title')} autoFocus placeholder="e.g. Deep-clean the steam room" maxLength={120} /></div>
         <div className="field full"><label htmlFor="tf-d">Details (optional)</label><textarea id="tf-d" className="textarea" value={f.desc} onChange={set('desc')} placeholder="What good looks like, where things are, who to ask…" /></div>

@@ -1,3 +1,5 @@
+import { branchOn } from './branches.js';
+
 export const ROLES = {
   owner: { label: 'Owner', desc: 'Everything: settings, pricing, finance, users' },
   manager: { label: 'Spa Manager', desc: 'Schedules, approvals, inventory, reports' },
@@ -36,7 +38,9 @@ const M = {
   derma:        { owner: 'full', manager: 'full', frontdesk: 'view', therapist: 'view', attendant: 'none', inventory: 'view', accountant: 'view' },
   production:   { owner: 'full', manager: 'full', frontdesk: 'none', therapist: 'none', attendant: 'none', inventory: 'full', accountant: 'view' },
   dental:       { owner: 'full', manager: 'view', frontdesk: 'none', therapist: 'none', attendant: 'none', inventory: 'none', accountant: 'view' },
+  dentalRecords:{ owner: 'full', manager: 'full', frontdesk: 'full', therapist: 'own', attendant: 'none', inventory: 'none', accountant: 'none' },
   institute:    { owner: 'full', manager: 'full', frontdesk: 'own', therapist: 'none', attendant: 'none', inventory: 'none', accountant: 'view' },
+  progress:     { owner: 'full', manager: 'full', frontdesk: 'none', therapist: 'own', attendant: 'none', inventory: 'none', accountant: 'none' }, // treatment plans, scores and photos
   /* Tasks & deadlines: full = give work to anyone and sign it off; own = your own tasks and to-dos */
   tasks:        { owner: 'full', manager: 'full', frontdesk: 'own', therapist: 'own', attendant: 'own', inventory: 'own', accountant: 'own' },
   /* Internal Platform Specification §5–11 */
@@ -59,6 +63,12 @@ const NEW_ROLES = {
   },
 };
 for (const [role, caps] of Object.entries(NEW_ROLES)) for (const [cap, lvl] of Object.entries(caps)) if (M[cap]) M[cap][role] = lvl;
+
+/* A branch that is switched off is off for everyone: page, menu, actions and data. */
+if (!branchOn('br_institute')) M.institute = {};
+
+/** Ranks someone can ask for on the sign-in page. Owner access is only given from Users. */
+export const REQUEST_ROLES = ['frontdesk', 'therapist', 'sales', 'attendant', 'inventory', 'accountant', 'hr', 'manager'];
 
 export const access = (role, cap) => M[cap]?.[role] ?? 'none';
 export const can = (role, cap) => access(role, cap) !== 'none';

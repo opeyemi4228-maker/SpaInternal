@@ -15,6 +15,7 @@ import { ACTIVE, shiftFor } from '../lib/availability';
 import { OPEN, CLOSE } from '../lib/clock';
 import { can } from '../lib/permissions';
 import MyDay from './MyDay';
+import SystemsStrip from '../components/SystemsStrip';
 
 const greet = (mins) => (mins < 12 * 60 ? 'Good morning' : mins < 17 * 60 ? 'Good afternoon' : 'Good evening');
 
@@ -162,7 +163,7 @@ function OpsDashboard() {
     const a = document.createElement('a');
     a.href = url;
     a.download = `spa-dashboard-${from}${from !== today ? `-to-${today}` : ''}.csv`;
-    a.click();
+    a.click(); window.dispatchEvent(new CustomEvent('esb:file', { detail: a.download }));
     URL.revokeObjectURL(url);
   };
 
@@ -188,6 +189,8 @@ function OpsDashboard() {
           </div>
         )}
       </header>
+
+      <SystemsStrip />
 
       <section className="dx-overview">
         <Vitals todays={todays} state={state} today={today} mins={mins} cap={capacity} onSite={onSite} />

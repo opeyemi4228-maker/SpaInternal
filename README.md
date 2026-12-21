@@ -1,6 +1,8 @@
 # ESB Brand — Internal Operations Platform
 
-The internal system for **ESB Brand** and its five branches: Derma Aesthetics & Pharmaceuticals, Skincare Kitchen, Rejuvenating Spa & Aesthetics, Dental Clinic and Skin Institute. Staff use it every day for the calendar, front desk and POS, clients, WhatsApp inbox, rosters, rooms, inventory, memberships, marketing, reports and settings, plus a page for each branch.
+The internal system for **ESB Brand** and its branches: Derma Aesthetics & Pharmaceuticals, Skincare Kitchen, Rejuvenating Spa & Aesthetics and Dental Clinic. The Skin Institute is switched off for now; its code and records are kept (see `src/lib/branches.js`). Staff use it every day for the calendar, front desk and POS, clients, WhatsApp inbox, rosters, rooms, inventory, memberships, marketing, reports and settings, plus a page for each branch.
+
+It runs as **desktop software** for Windows and Mac, and in a web browser. Both work **online and offline**.
 
 It is one **Next.js** application (Node.js):
 
@@ -27,7 +29,24 @@ The first start creates the database with sample data (65 days of history and 10
 | `npm run build` | Builds for production (into `.next/`) |
 | `npm start` | Serves the production build (`PORT`, default 3000) |
 | `npm run build-and-start` | Both of the above |
+| `npm run desktop` | Opens the desktop app from the code |
+| `npm run desktop:mac` / `npm run desktop:win` | Makes the installers in `dist/` |
 | `npm run reset-db` | Deletes the local SQLite database; the next start creates fresh sample data |
+
+### Desktop app
+
+Built with Electron (`desktop/`). It carries its own server, so every screen opens without internet. On first start it asks where the data lives:
+
+- **On this computer**: a database file on that computer only. It starts with the sample data. A backup is kept for each of the last 14 days, and **File → Save a backup** makes one anywhere.
+- **On the ESB server**: shared with every branch. The server must run this version or newer.
+
+The installers are not signed with an Apple or Microsoft certificate, so both systems warn the first time they are opened.
+
+### Working offline
+
+After someone has signed in once on a device, it keeps an encrypted copy of what they are allowed to see (unlocked by their password, for up to 7 days). Bookings, sales, clients, tasks and clock-ins made offline wait on that device and are sent, in order, when the connection returns. Each change has a key, so the server saves it once even if it is sent twice. If the server refuses one (for example, the time was taken meanwhile), the button at the top turns red and explains why.
+
+Some things need a connection: anything needing a manager PIN, staff accounts, settings, campaigns and closing commissions (`ONLINE_ONLY` in `src/store/offline.js`). Offline support is on in production builds only, not with `npm run dev`.
 
 ### Demo accounts
 
@@ -74,6 +93,11 @@ Then, in **Settings → Users & roles**, add each staff member with a password, 
 | `DEMO` | `1` | `0` turns off sample logins and the reset button |
 | `OWNER_EMAIL`, `OWNER_PASSWORD` | — | Owner account on the first start when `DEMO=0` |
 | `DEMO_ROLLOVER` | off | `1` rebuilds sample data each new day (demo kiosks only) |
+| `CRON_SECRET` | — | Lets Vercel Cron call `/api/cron` at 8 am Lagos time to send the day's follow-ups |
+| `TERMII_API_KEY`, `TERMII_SENDER_ID` | — | SMS follow-ups through Termii (sender ID defaults to `ESBBrand`) |
+| `RESEND_API_KEY`, `EMAIL_FROM` | — | Email follow-ups through Resend, e.g. `EMAIL_FROM="ESB Brand <hello@esbbrand.ng>"` |
+
+Without SMS or email keys, follow-ups are still worked out every day but are marked **“recorded, not sent”** in Marketing → Outbox and on the client's message history.
 
 ## How it works
 
@@ -98,7 +122,7 @@ Then, in **Settings → Users & roles**, add each staff member with a password, 
 - Anyone can change their own password from the name menu.
 
 **Background jobs** (checked on requests, at most every 20 s):
-- Release unpaid online holds after the hold time (default 10 minutes); the slot reopens and the waitlist is notified.
+- Release unpaid online holds after the hold time (default 10 minutes); the slot reopens and the next person on the waitlist is marked “Slot open”.
 - Optionally mark no-shows after the grace period (Settings → Business rules).
 
 ## What's in it (mapped to the spec)
@@ -106,20 +130,28 @@ Then, in **Settings → Users & roles**, add each staff member with a password, 
 | Spec section | Where |
 |---|---|
 | 5.1 Booking & calendar engine | **Calendar** has therapist, room and week views. A booking is accepted only when the therapist is qualified and rostered, a suitable room is free, and so is the clean-up buffer. Also: drag-and-drop with clash blocking, couples bookings, blocked time, the waitlist, deposits with timed payment holds, the status flow, no-show rules. |
-| 5.2 CRM | **Clients**: segments, profile, preferences, role-based health data, visit and purchase history, message log, duplicate checks, marketing consent per channel, CSV export. |
+| 5.2 CRM | **Clients**: one profile across every branch. Each client's usual gap between visits is learned from their history and puts them in a group: Regular, New, Due or At risk. Also: profile, preferences, role-based health data, visit and purchase history, message log, referrals, duplicate checks, marketing consent per channel, CSV export. |
+| Loyalty | Points on every naira in any branch. Silver, Gold and Platinum tiers from 12-month spend (Gold ×1.25 and Platinum ×1.5 points), plus bonuses for every 10th visit, for referrals and for trying a new branch. Points are redeemed at the till and taken back on refunds; each client has a points history. Thresholds and bonuses are in Settings → Business rules. |
+| Follow-ups | Every morning: a thank-you the day after a visit, a reminder the day before a booking, a “time for your next visit” when a client is due, a birthday treat (code BDAY15) and a win-back offer (code WELCOMEBACK) when a client goes quiet. They go by SMS and email to clients who agreed. **Marketing → Call list** gives staff the due and at-risk clients to phone, and records how each call went. |
+| Clinical records | **Derma** (and each client's Treatments tab): consent forms valid for a year, progress notes with weight and waist for the weight-loss programme, and follow-up dates. A drip or injection can't start without a valid consent form. |
+| Client progress | **Client Progress** (and each client's Treatments tab): a treatment plan has a goal, a number of sessions and the days between them. Each note on the plan counts as a session and can carry a severity score (0–10) or weight, which draws the chart. Before/after photos need the client's agreement and a connection, are stored apart from the shared data, and are never kept on the device. Therapists see only clients they treat; front desk, sales and HR see none of it. |
+| Equipment | **Rooms & Facilities → Equipment**. Services list the machines they need, and a slot is offered only when one is free. |
+| Branches | **Skincare Kitchen**: sales by skin concern. **Skin Institute** (switched off for now): course intakes with start dates and seats, and a full intake can't be overbooked. **Dental Clinic**: patient files and appointment requests taken before opening. On opening, the hired dentist gets a bookable staff account. |
 | 5.3 Front desk & POS | **Front Desk** covers arrivals and check-in (locker, robe, intake). The bill takes services, retail, gift cards and tips; payments can be split across cash, card, transfer, online, gift card, credits or points. Also: promo codes, PIN-approved discounts, receipts, the rebook prompt, refunds with reason codes, and cash-up with variances. |
 | 5.4 Catalog | **Services & Pricing**: the owner adds and edits services; a manager proposes prices for the owner to approve. Every price change is audited. |
 | 5.5 Staff | **Staff & Rosters** covers the roster editor, leave and shift-swap approvals, and the commission engine with payroll export. Users and permissions are under **Settings**. |
 | 5.6 Rooms | **Rooms & Facilities** has the live status board, turnover checklist, wet-area logs with alerts, maintenance tickets, and opening and closing checklists. |
 | 5.7 Inventory | **Inventory**: one stock count shared by the desk and treatments. Treatment recipes deduct back-bar stock automatically. Also: products, adjustments, cycle counts, auto-drafted purchase orders with manager approval, partial deliveries. |
 | 5.8 Packages, memberships, gift cards | **Memberships & Gifts**: plans, credits, pause and resume, failed-payment retry, gift cards and their liability. |
-| 5.9 Marketing | **Marketing**: automations, campaigns to segments (opt-outs excluded), promo codes, NPS follow-up. |
+| 5.9 Marketing | **Marketing**: follow-ups with an outbox, the daily call list, campaigns to segments (opt-outs excluded), promo codes, NPS follow-up. |
 | 5.10 / 11 Finance & KPIs | **Dashboard** and **Reports**: every Section 11 KPI, revenue breakdowns, a P&L with recorded expenses, CSV export. |
 | 5.12 Settings & audit | **Settings**: business rules, users and roles, templates, integrations, the audit log, server-side JSON export. |
 
 ## Code map
 
 ```
+desktop/                    the Windows and Mac app
+public/sw.js                keeps the screens on the device for offline use
 app/api/[...path]/route.js  the API's Next.js entry point
 server/
   api.js          every API route, background jobs, first-run setup
@@ -127,15 +159,20 @@ server/
   db.js           Postgres (Vercel) and SQLite (local) storage
   auth.js         password/PIN hashing, sessions, attempt limits (stored in the database)
   redact.js       what each role is allowed to receive
+  messaging.js    sends queued follow-ups (Termii SMS, Resend email)
 src/
   store/actions.js   every data change, with its permission and approval rules (runs on the server)
   store/store.jsx    sign-in, live state, run(action), the PIN prompt
+  store/offline.js   the encrypted copy on the device and the queue of unsent work
+  lib/replay.js      keys that make each change save only once
   store/patch.js     applies server patches in the browser
-  lib/availability.js booking engine: clashes, validation, slot finding
+  lib/availability.js booking engine: clashes, equipment, consent warnings, slot finding
+  lib/crm.js          visit rhythm, segments, tiers and bonuses, follow-up planner, call list
+  data/system1.js     adds CRM, loyalty, clinical, equipment, intake and dental records to any database
   lib/permissions.js  role × capability matrix (Section 4.2)
   lib/selectors.js    KPIs, revenue series, alerts
   data/seed.js        sample data for demo mode
-  data/esb.js         ESB Brand: the five branches and their records (also upgrades older databases)
+  data/esb.js         ESB Brand: the branches and their records (also upgrades older databases)
   views/, components/ screens
 ```
 
@@ -143,6 +180,5 @@ src/
 
 These are shown in **Settings → Integrations** but are not wired to real services:
 - Paystack payments and webhooks;
-- the WhatsApp Business Platform and SMS/email sending. Messages are written to each client's message log, not sent;
-- two-factor sign-in for the owner and managers;
-- an offline mode for the front desk.
+- the WhatsApp Business Platform. Buttons that say WhatsApp open it with the message typed (`src/lib/whatsapp.js`); staff press send there. SMS and email follow-ups are sent once the Termii and Resend keys are set;
+- two-factor sign-in for the owner and managers.

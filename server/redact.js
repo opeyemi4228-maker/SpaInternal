@@ -4,6 +4,8 @@
  */
 import { access, can } from '../src/lib/permissions.js';
 import { canSeeTask } from '../src/lib/tasks.js';
+import { branchOn } from '../src/lib/branches.js';
+import { CLINICAL_SKILLS } from '../src/lib/progress.js';
 
 const SECRET_STAFF = ['passwordHash', 'pinHash', 'pin'];
 const SECRET_SETTINGS = ['managerPin'];
@@ -13,7 +15,16 @@ function hiddenCollection(coll, role) {
   switch (coll) {
     case 'audit': return !can(role, 'audit');
     case 'conversations': return !can(role, 'inbox');
-    case 'messageLog': return !can(role, 'clients');
+    case 'messageLog':
+    case 'outbox':
+    case 'calls':
+    case 'loyaltyLog': return !can(role, 'clients');
+    case 'treatmentPlans':
+    case 'photos': return !can(role, 'progress');
+    case 'consents': return !can(role, 'health');
+    case 'treatmentRecords': return !['full', 'own'].includes(access(role, 'health'));
+    case 'dentalFiles':
+    case 'dentalRequests': return !can(role, 'dentalRecords');
     case 'expenses': return !can(role, 'finance');
     case 'cashups': return !(can(role, 'payments') || can(role, 'finance'));
     case 'giftCards':
@@ -23,17 +34,19 @@ function hiddenCollection(coll, role) {
     case 'purchaseOrders':
     case 'stockMoves': return !can(role, 'inventory');
     case 'sales': return role === 'attendant' || role === 'hr';
+    case 'sessions':
+    case 'syncLog': return true;
+    case 'accessRequests': return !can(role, 'settings');
+    case 'courses':
+    case 'students': return !can(role, 'institute');
+    case 'batches': return !(can(role, 'production') || can(role, 'inventory'));
+    case 'recruits': return !can(role, 'dental');
     case 'leads': return !can(role, 'leads');
     case 'ownershipLog': return !(can(role, 'ownership') || role === 'sales');
     case 'commissionPeriods':
     case 'targets': return !(can(role, 'commissions') || can(role, 'commissionRun'));
     case 'procedures': return !can(role, 'procedures');
     case 'attendance': return !can(role, 'attendance');
-    case 'sessions': return true;
-    case 'accessRequests': return !can(role, 'settings');
-    case 'students': return !can(role, 'institute');
-    case 'batches': return !(can(role, 'production') || can(role, 'inventory'));
-    case 'recruits': return !can(role, 'dental');
     default: return false;
   }
 }
@@ -69,8 +82,9 @@ export function viewEntity(coll, e, ctx) {
     }
     case 'clients': {
       const lvl = access(role, 'clients');
-      if (lvl === 'full') return e;
-      if (lvl === 'own' && ctx.ownClients?.has(e.id)) return e;
+      if (lvl === 'full') return access(role, 'health') === 'full' ? e : { ...e, skinProfile: null }; // front desk: alert flags only
+      // An advisor owns the relationship, not the medical file.
+      if (lvl === 'own' && ctx.ownClients?.has(e.id)) return access(role, 'health') === 'none' ? { ...e, conditions: [], allergies: [], skinProfile: null } : e;
       return limitedClient(e);
     }
     case 'bookings': {
@@ -83,8 +97,33 @@ export function viewEntity(coll, e, ctx) {
       if (role === 'therapist') return e.items.some((l) => l.staffId === user.id) || e.tipStaffId === user.id ? e : null;
       return e;
     }
-    case 'messageLog': {
+    case 'messageLog':
+    case 'outbox':
+    case 'calls':
+    case 'loyaltyLog': {
       if (access(role, 'clients') === 'own') return ctx.ownClients?.has(e.clientId) ? e : null;
+      return e;
+    }
+    case 'consents':
+    case 'treatmentRecords': {
+      if (access(role, 'health') === 'own') return ctx.ownClients?.has(e.clientId) ? e : null;
+      return e;
+    }
+    case 'treatmentPlans':
+    case 'photos': {
+      if (access(role, 'progress') === 'full') return e;
+      return ctx.ownClients?.has(e.clientId) && (user.skills || []).some((k) => CLINICAL_SKILLS.includes(k)) ? e : null;
+    }
+    case 'dentalFiles': {
+      if (role === 'therapist' && !(user.skills || []).includes('dental')) return null;
+      if (access(role, 'dentalRecords') === 'own') return ctx.ownClients?.has(e.clientId) ? e : null;
+      // Front desk sees that a file exists and what the patient wants, not their medical history.
+      if (access(role, 'health') !== 'full') return { ...e, medicalHistory: '', medications: '', notes: '', limited: true };
+      return e;
+    }
+    case 'dentalRequests': {
+      if (role === 'therapist' && !(user.skills || []).includes('dental')) return null;
+      if (access(role, 'dentalRecords') === 'own') return ctx.ownClients?.has(e.clientId) ? e : null;
       return e;
     }
     case 'accessRequests': {
@@ -92,7 +131,8 @@ export function viewEntity(coll, e, ctx) {
       delete out.passwordHash; // the requested password stays on the server
       return out;
     }
-    case 'tasks': return canSeeTask(e, user) ? e : null; // your own work, or everything for managers
+    case 'branches': return branchOn(e.id) ? e : null;
+    case 'tasks': return canSeeTask(e, user) && branchOn(e.branchId) ? e : null;
     case 'orders': return role === 'sales' && !ctx.ownClients?.has(e.clientId) ? null : e;
     case 'leads': return access(role, 'leads') === 'own' && e.ownerId !== user.id ? null : e;
     case 'ownershipLog': return role === 'sales' && e.to !== user.id && e.from !== user.id ? null : e;
@@ -102,7 +142,7 @@ export function viewEntity(coll, e, ctx) {
       if (access(role, 'commissions') === 'full' || can(role, 'commissionRun')) return e;
       const mine = (x) => x.staffId === user.id;
       return { ...e, totals: e.totals ? { [user.id]: e.totals[user.id] ?? 0 } : null, adjustments: (e.adjustments || []).filter(mine), queries: (e.queries || []).filter(mine) };
-    }
+    } // your own work, or everything for managers
     case 'leaveRequests':
     case 'swaps': {
       if (can(role, 'approve')) return e;

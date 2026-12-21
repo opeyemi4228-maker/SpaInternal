@@ -15,33 +15,41 @@ const RULES = [
   ['Deposits & cancellation', [
     ['depositPct', 'Deposit for online bookings', '%'], ['freeCancelHours', 'Free cancellation window', 'hours'], ['noShowsForPrepay', 'No-shows before full prepayment', 'count'],
   ]],
-  ['Commission', [['serviceCommission', 'Service commission', '%'], ['retailCommission', 'Retail commission', '%']]],
   ['Discounts & refunds', [['frontDeskDiscountLimit', 'Front-desk discount limit', '%'], ['refundWithoutManager', 'Refund without manager', '₦']]],
   ['Loyalty & tax', [['pointsPerThousand', 'Points per ₦1,000 spent', 'pts'], ['pointValue', 'Value of 1 point', '₦'], ['vatPct', 'VAT rate', '%']]],
+  ['Loyalty tiers & bonuses', [
+    ['tierGold', 'Gold from (12-month spend) · ×1.25 points', '₦'], ['tierPlatinum', 'Platinum from (12-month spend) · ×1.5 points', '₦'],
+    ['bonusTenthVisit', 'Bonus on every 10th visit', 'pts'], ['bonusReferral', 'Bonus for referring a new client', 'pts'], ['bonusNewBranch', 'Bonus for trying a new branch', 'pts'],
+  ]],
+  ['Client rhythm & follow-ups', [
+    ['rhythmDefaultDays', 'Usual gap assumed until a 2nd visit', 'days'], ['atRiskFactor', '“At risk” after this × their usual gap', '×'],
+    ['birthdayLeadDays', 'Birthday message, days before', 'days'], ['callListSize', 'Clients on the daily call list', 'max'], ['callCooldownDays', 'Don’t call the same client again for', 'days'],
+  ]],
 ];
 
 const MATRIX = [
   ['View calendar', 'calendar'], ['Create / edit bookings', 'bookings'], ['Client profiles', 'clients'], ['Health / intake data', 'health'], ['Take payments', 'payments'],
-  ['Approve discounts & refunds above limit', 'approve'], ['Edit prices / services', 'prices'], ['Rosters', 'rosters'], ['Commissions / payroll', 'commissions'],
+  ['Approve discounts & refunds above limit', 'approve'], ['Edit prices / services', 'prices'], ['Rosters', 'rosters'], ['Commissions', 'commissions'], ['Run & approve commissions', 'commissionRun'],
+  ['Leads & pipeline', 'leads'], ['Assign clients to advisors', 'ownership'], ['Procedures', 'procedures'], ['Client progress & photos', 'progress'], ['HR records', 'hr'], ['Attendance', 'attendance'], ['Tasks', 'tasks'],
   ['Inventory', 'inventory'], ['Room & facility logs', 'rooms'], ['Finance reports', 'finance'], ['Users & settings', 'settings'], ['Audit log', 'audit'],
 ];
 const SYM = { full: '✅', view: '👁', own: '🔸', flags: '🔸', none: '—' };
 
 const TEMPLATES = [
-  ['Booking confirmed', 'Hi {{first_name}}, your {{service}} ({{duration}} min) is confirmed for {{date}}, {{time}} with {{therapist}}. Please arrive 15 min early. Manage booking: {{link}}', 'Approved'],
-  ['Reminder 24 h', 'Reminder: your appointment is tomorrow at {{time}}. Reply 1 to confirm, 2 to reschedule.', 'Approved'],
-  ['Reminder 2 h', 'See you at {{time}} today! Directions: {{map_link}}', 'Approved'],
-  ['Aftercare', 'Thank you for visiting! Drink plenty of water today. Products used in your treatment: {{link}}', 'Approved'],
-  ['Review request', 'How was your visit? Tap to rate us: {{link}}', 'Approved'],
-  ['Birthday', 'Happy early birthday! Enjoy 15% off any treatment this month: {{code}}', 'Pending review'],
-  ['Win-back', 'We miss you, {{first_name}}! Here’s ₦5,000 off your next visit.', 'Approved'],
-  ['Gift card delivered', '{{buyer}} sent you a {{amount}} Rejuvenating Spa gift card! Code: {{code}}. Book: {{link}}', 'Approved'],
-  ['Order dispatched', 'Your order is on the way! Track: {{link}}', 'Approved'],
+  ['Booking confirmed', 'Hi {{first_name}}, your {{service}} ({{duration}} min) is confirmed for {{date}}, {{time}} with {{therapist}}. Please arrive 15 min early. Manage booking: {{link}}', 'Example'],
+  ['Reminder 24 h', 'Reminder: your appointment is tomorrow at {{time}}. Reply 1 to confirm, 2 to reschedule.', 'Example'],
+  ['Reminder 2 h', 'See you at {{time}} today! Directions: {{map_link}}', 'Example'],
+  ['Aftercare', 'Thank you for visiting! Drink plenty of water today. Products used in your treatment: {{link}}', 'Example'],
+  ['Review request', 'How was your visit? Tap to rate us: {{link}}', 'Example'],
+  ['Birthday', 'Happy early birthday! Enjoy 15% off any treatment this month: {{code}}', 'Example'],
+  ['Win-back', 'We miss you, {{first_name}}! Here’s ₦5,000 off your next visit.', 'Example'],
+  ['Gift card delivered', '{{buyer}} sent you a {{amount}} Rejuvenating Spa gift card! Code: {{code}}. Book: {{link}}', 'Example'],
+  ['Order dispatched', 'Your order is on the way! Track: {{link}}', 'Example'],
 ];
 const INTEGRATIONS = [
   ['Paystack', 'Online payments, payment links, membership subscriptions', 'Not connected · needs API keys'],
   ['Flutterwave', 'Backup gateway (card, transfer, USSD)', 'Not connected'],
-  ['WhatsApp Business Platform', 'Official number · templates · shared inbox', 'Not connected · messages are logged, not sent'],
+  ['WhatsApp Business Platform', 'Official number · templates · shared inbox', 'Not connected · staff press send in WhatsApp themselves'],
   ['Termii', 'SMS fallback for reminders', 'Not connected'],
   ['Amazon SES', 'Receipts and email campaigns', 'Not connected'],
   ['Moniepoint POS', 'Card terminal linked to sales', 'Manual · enter card totals at cash-up'],
@@ -50,8 +58,17 @@ const INTEGRATIONS = [
   ['Google Business Profile', 'Booking link and reviews', 'Not connected'],
 ];
 
+function integrations(state) {
+  const m = state.messagingStatus || {};
+  return INTEGRATIONS.map(([n, d, st]) => {
+    if (n === 'Termii') return [n, 'SMS for follow-ups and reminders', m.sms ? 'Connected · follow-up SMS are sent' : 'Not connected · set TERMII_API_KEY on the server'];
+    if (n === 'Amazon SES') return ['Resend (email)', 'Follow-up emails and receipts', m.email ? 'Connected · follow-up emails are sent' : 'Not connected · set RESEND_API_KEY and EMAIL_FROM'];
+    return [n, d, st];
+  });
+}
+
 export default function Settings() {
-  const { role } = useStore();
+  const { role, state } = useStore();
   const [params] = useSearchParams();
   const [tab, setTab] = useState(() => {
     const want = params.get('tab'); // alerts link straight to a tab, e.g. ?tab=roles
@@ -68,7 +85,7 @@ export default function Settings() {
       {tab === 'rules' && <Rules />}
       {tab === 'roles' && <Roles />}
       {tab === 'templates' && <Templates />}
-      {tab === 'integrations' && <div className="grid g-3">{INTEGRATIONS.map(([n, d, s]) => <div key={n} className="card" style={{ padding: 18 }}><div className="row between"><span className="strong"><Plug size={14} style={{ verticalAlign: -2 }} /> {n}</span><Badge tone={s.startsWith('Not') ? '' : 'info'}>{s.split(' ·')[0]}</Badge></div><div className="small muted mt-8">{d}</div><div className="xs muted mt-8">{s}</div></div>)}</div>}
+      {tab === 'integrations' && <div className="grid g-3">{integrations(state).map(([n, d, s]) => <div key={n} className="card" style={{ padding: 18 }}><div className="row between"><span className="strong"><Plug size={14} style={{ verticalAlign: -2 }} /> {n}</span><Badge tone={s.startsWith('Not') ? '' : 'info'}>{s.split(' ·')[0]}</Badge></div><div className="small muted mt-8">{d}</div><div className="xs muted mt-8">{s}</div></div>)}</div>}
       {tab === 'audit' && <Audit />}
       {tab === 'data' && <Data />}
     </>
@@ -94,7 +111,7 @@ function Rules() {
               {items.map(([k, label, unit]) => (
                 <div key={k} className="row between">
                   <label className="small" htmlFor={k}>{label}</label>
-                  <div className="row" style={{ gap: 6 }}><input id={k} className="input sm num" type="number" style={{ width: 110, textAlign: 'right' }} value={f[k]} onChange={(e) => setF({ ...f, [k]: Number(e.target.value) })} /><span className="xs muted" style={{ width: 40 }}>{unit}</span></div>
+                  <div className="row" style={{ gap: 6 }}><input id={k} className="input sm num" type="number" step={k === 'atRiskFactor' ? 0.1 : 1} style={{ width: 110, textAlign: 'right' }} value={f[k] ?? ''} onChange={(e) => setF({ ...f, [k]: Number(e.target.value) })} /><span className="xs muted" style={{ width: 40 }}>{unit}</span></div>
                 </div>
               ))}
               {group === 'Loyalty & tax' && <label className="check small"><input type="checkbox" checked={f.vatEnabled} onChange={(e) => setF({ ...f, vatEnabled: e.target.checked })} />Charge VAT at checkout</label>}
@@ -238,7 +255,7 @@ function Users() {
   );
 }
 
-const SKILLS = { massage: 'Massage', prenatal: 'Prenatal', facial: 'Facial', body: 'Body', nails: 'Nails', waxing: 'Waxing', mens: "Men's" };
+const SKILLS = { massage: 'Massage', prenatal: 'Prenatal', facial: 'Facial', body: 'Body', nails: 'Nails', waxing: 'Waxing', mens: "Men's", iv: 'IV & injections (Derma)', derma: 'Skin clinic', dental: 'Dental' };
 
 function UserModal({ u, onClose }) {
   const { run, toast, user } = useStore();
@@ -252,7 +269,7 @@ function UserModal({ u, onClose }) {
     const r = await run('staff.save', { id: u?.id, fields: { ...f, password: f.password || undefined, pin: f.pin || undefined } });
     setBusy(false);
     if (r.abort) return setErr(r.error);
-    toast(u ? `${f.name} updated${f.password ? ' · new password set' : ''}` : `${f.name} can now sign in`);
+    toast(r.released ? `${f.name} updated · ${r.released} clients now wait for a new advisor in Sales → Unassigned` : u ? `${f.name} updated${f.password ? ' · new password set' : ''}` : `${f.name} can now sign in`);
     onClose();
   };
   return (

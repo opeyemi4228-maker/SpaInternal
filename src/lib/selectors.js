@@ -1,9 +1,12 @@
+import { planProgress } from './progress';
 import { useMemo } from 'react';
 import { useStore } from '../store/store';
 import { addDays, diffDays, fmtTime, isoDate, naira, sum } from './format.js';
-import { ACTIVE } from './availability.js';
-import { can } from './permissions.js';
+import { ACTIVE, shiftRecord } from './availability.js';
+import { access, can } from './permissions.js';
+import { callList, consentFormFor, validConsent, CONSENT_FORMS } from './crm.js';
 import { dueState, managesTasks } from './tasks.js';
+import { hrAlerts, unreadProtocols, GRACE_MINS } from './sales.js';
 
 export const saleNet = (s) => s.subtotal - s.discount - (s.refunded || 0);
 export const saleService = (s) => sum(s.items.filter((i) => i.kind === 'service'), (i) => i.price * i.qty);
@@ -126,6 +129,22 @@ export function useAlerts() {
     if (lowNps.length) add({ id: 'nps', tone: 'critical', title: `${lowNps.length} unhappy client${lowNps.length > 1 ? 's' : ''} to follow up`, detail: lowNps.slice(0, 2).map((r) => `${C[r.clientId]?.name} (${r.score}/10)`).join(', '), to: '/marketing', cap: 'marketing' });
     const failed = state.credits.filter((c) => c.status === 'payment_failed');
     if (failed.length) add({ id: 'mfail', tone: 'warn', title: `${failed.length} membership payment failed`, detail: failed.map((f) => C[f.clientId]?.name).join(', '), to: '/memberships', cap: 'memberships' });
+    // Clinical: follow-ups due and consent missing for today's treatments
+    const follow = (state.treatmentRecords || []).filter((r) => r.followUpOn && !r.followUpDone && r.followUpOn <= today);
+    if (follow.length) add({ id: 'clin_follow', tone: follow.some((r) => r.followUpOn < today) ? 'warn' : 'info', title: `${follow.length} treatment follow-up${follow.length > 1 ? 's' : ''} due`, detail: follow.slice(0, 3).map((r) => C[r.clientId]?.name).join(', '), to: '/derma', cap: 'health' });
+    // Treatment plans whose next session is late and not booked
+    const latePlans = (state.treatmentPlans || []).filter((p) => p.status === 'active' && planProgress(state, p, today).late);
+    if (latePlans.length) add({ id: 'plans_late', tone: 'warn', title: `${latePlans.length} treatment plan${latePlans.length > 1 ? 's' : ''} overdue a session`, detail: latePlans.slice(0, 3).map((p) => C[p.clientId]?.name).join(', '), to: '/progress?show=late', cap: 'progress' });
+    upcoming.forEach((b) => {
+      const form = consentFormFor(S[b.serviceId]);
+      if (form && can(role, 'health') && !validConsent(state, b.clientId, form, today)) add({ id: `consent_${b.id}`, tone: 'critical', title: `No ${CONSENT_FORMS[form].toLowerCase()}: ${C[b.clientId]?.name}`, detail: `${S[b.serviceId]?.name} · ${fmtTime(b.start)} · record it before treatment starts`, to: `/clients?id=${b.clientId}`, cap: 'health', staffId: b.staffId });
+    });
+    const failedMsgs = (state.outbox || []).filter((m) => m.status === 'failed').length;
+    if (failedMsgs) add({ id: 'outbox_failed', tone: 'warn', title: `${failedMsgs} follow-up message${failedMsgs > 1 ? 's' : ''} failed to send`, detail: 'Check the number or email, then retry', to: '/marketing?tab=outbox', cap: 'marketing' });
+    if (can(role, 'clients') && role !== 'therapist') {
+      const calls = callList(state, today).length;
+      if (calls) add({ id: 'calls', tone: 'info', title: `${calls} client${calls > 1 ? 's' : ''} to call today`, detail: 'Due or going quiet, with nothing booked', to: '/marketing?tab=calls', cap: 'clients' });
+    }
     if (mins >= 20 * 60 + 30 && !state.cashups.some((c) => c.date === today)) add({ id: 'cashup', tone: 'warn', title: 'Cash-up not done', detail: 'Run end-of-day cash-up before closing', to: '/front-desk?tab=cashup', cap: 'payments' });
 
     // Tasks & deadlines
@@ -150,6 +169,31 @@ export function useAlerts() {
       }
     }
 
+    // ERM: HR records, protocols to read, lateness, commission queries
+    let hrCount = 0;
+    if (access(role, 'hr') === 'full' || role === 'manager') {
+      const due = hrAlerts(state, today).filter((a) => a.date <= addDays(today, 30));
+      const gone = due.filter((a) => a.date < today);
+      if (gone.length) add({ id: 'hr_expired', tone: 'critical', title: `${gone.length} expired certificate${gone.length > 1 ? 's' : ''} or document${gone.length > 1 ? 's' : ''}`, detail: gone.slice(0, 3).map((a) => `${a.s.name.split(' ')[0]} · ${a.label}`).join(', '), to: '/people?tab=overview', cap: 'hr' });
+      if (due.length > gone.length) add({ id: 'hr_due', tone: 'warn', title: `${due.length - gone.length} HR item${due.length - gone.length > 1 ? 's' : ''} due within 30 days`, detail: due.filter((a) => a.date >= today).slice(0, 3).map((a) => `${a.s.name.split(' ')[0]} · ${a.label}`).join(', '), to: '/people?tab=overview', cap: 'hr' });
+      hrCount += due.length;
+    }
+    if (['owner', 'manager', 'hr'].includes(role)) {
+      const lateRev = (state.attendance || []).filter((a) => ['late', 'unscheduled'].includes(a.status) && diffDays(today, a.date) <= 14);
+      if (lateRev.length) add({ id: 'att_review', tone: 'info', title: `${lateRev.length} late arrival${lateRev.length > 1 ? 's' : ''} to review`, detail: 'Excuse or mark not excused', to: '/people?tab=attendance', cap: 'attendance' });
+      hrCount += lateRev.length;
+    }
+    const mineAtt = (state.attendance || []).find((a) => a.staffId === user.id && a.date === today);
+    const myShift = shiftRecord(state, user.id, today);
+    if (!mineAtt && myShift?.type === 'work' && mins > myShift.start + GRACE_MINS && role !== 'owner') {
+      add({ id: 'att_me', tone: 'warn', title: 'You haven’t clocked in today', detail: `Your shift started at ${fmtTime(myShift.start)}`, to: '/people', cap: 'attendance' });
+      hrCount += 1;
+    }
+    const toRead = (state.procedures ? unreadProtocols(state, user) : []).length;
+    if (toRead) add({ id: 'proc_read', tone: 'info', title: `${toRead} protocol${toRead > 1 ? 's' : ''} to read and confirm`, detail: 'New or updated treatment procedures', to: '/procedures', cap: 'procedures' });
+    const openQ = (state.commissionPeriods || []).flatMap((p) => (p.queries || []).filter((q) => q.status === 'open'));
+    if (openQ.length && can(role, 'commissionRun')) add({ id: 'comm_q', tone: 'warn', title: `${openQ.length} commission quer${openQ.length > 1 ? 'ies' : 'y'} to answer`, detail: 'Answer before the month can be approved', to: '/commissions', cap: 'commissionRun' });
+
     // Filter by what the current role may see
     const visibleTo = (a) => !a.cap || (can(role, a.cap) && (!a.staffId || role !== 'therapist' || a.staffId === user.id));
     const visible = list.filter(visibleTo);
@@ -165,6 +209,8 @@ export function useAlerts() {
         rooms: state.rooms.filter((r) => r.status === 'needs_cleaning').length + state.tickets.filter((t) => t.status !== 'fixed' && t.priority === 'high').length,
         stock: low.length,
         tasks: taskCount,
+        hr: hrCount,
+        protocols: toRead,
       },
     };
   }, [state, now, role, user]);

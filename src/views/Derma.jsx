@@ -1,6 +1,8 @@
 'use client';
 import { useMemo, useState } from 'react';
-import { CalendarPlus, Clock, Droplet, PackageSearch, Receipt, Scale, ShieldAlert, ShoppingCart, Stethoscope, Syringe } from 'lucide-react';
+import { CalendarPlus, Check, ClipboardSignature, Clock, Droplet, FileText, PackageSearch, Plus, Receipt, Scale, ShieldAlert, ShoppingCart, Stethoscope, Syringe } from 'lucide-react';
+import { ConsentModal, TreatmentModal, canKeepRecords, consentState } from '../components/clinical';
+import { CONSENT_FORMS, PROGRAMMES, consentFormFor, validConsent } from '../lib/crm';
 import { useStore } from '../store/store';
 import { Avatar, Locked } from '../components/ui';
 import { KpiCard } from '../components/dash';
@@ -8,7 +10,7 @@ import { Pills, daysCover, productUsage } from '../components/commerce';
 import { branchSales } from '../lib/brand';
 import { Link } from '../lib/router';
 import { addDays, fmtDate, fmtDuration, fmtTime, naira, num, sum } from '../lib/format';
-import { can } from '../lib/permissions';
+import { access, can } from '../lib/permissions';
 
 const BRANCH = 'br_derma';
 const CAT = { 'IV Treatments': ['var(--cat-3)', Droplet], 'Weight Loss': ['var(--cat-2)', Scale] };
@@ -61,6 +63,8 @@ export default function Derma() {
         <KpiCard label="Weight loss · 30 days" value={num(wlCount)} sub="injections, consults and products" icon={Scale} />
         <KpiCard label="Low stock" value={num(low.length)} sub={low.length ? low.map((p) => p.name.split(' ').slice(0, 2).join(' ')).join(', ') : 'everything stocked'} icon={PackageSearch} />
       </section>
+
+      <ClinicalPanel upcoming={upcoming} />
 
       <div className="esb-hero">
         <section className="dx-card">
@@ -150,5 +154,82 @@ export default function Derma() {
         {can(role, 'inventory') && <div className="row mt-12"><Link className="dx-link" to="/inventory">Manage stock and orders in Inventory →</Link></div>}
       </section>
     </div>
+  );
+}
+
+/** Follow-ups due, clients on a programme, and consent forms. */
+function ClinicalPanel({ upcoming }) {
+  const { state, role, user, run, toast, now } = useStore();
+  const [tab, setTab] = useState('follow');
+  const [note, setNote] = useState(null);
+  const [consent, setConsent] = useState(null);
+  if (!can(role, 'health')) return null;
+  const seeNotes = ['full', 'own'].includes(access(role, 'health'));
+  const keep = canKeepRecords(state, user, role);
+  const C = Object.fromEntries(state.clients.map((c) => [c.id, c]));
+  const S = Object.fromEntries(state.services.map((s) => [s.id, s]));
+  const records = (state.treatmentRecords || []).filter((r) => r.programme !== 'dental');
+  const follow = records.filter((r) => r.followUpOn && !r.followUpDone && r.followUpOn <= addDays(now.today, 7)).sort((a, b) => a.followUpOn.localeCompare(b.followUpOn));
+  const latest = new Map();
+  for (const r of records) { const p = latest.get(r.clientId); if (!p || r.date > p.date) latest.set(r.clientId, r); }
+  const onProgramme = [...latest.values()].sort((a, b) => b.date.localeCompare(a.date));
+  const weightTrend = (clientId) => { const w = records.filter((r) => r.clientId === clientId && r.weightKg).sort((a, b) => a.date.localeCompare(b.date)); return w.length > 1 ? w[0].weightKg - w[w.length - 1].weightKg : null; };
+  const missing = upcoming.filter((b) => { const f = consentFormFor(S[b.serviceId]); return f && !validConsent(state, b.clientId, f, b.date); });
+  const consents = (state.consents || []).filter((c) => ['iv', 'weight', 'aesthetics'].includes(c.form) && !c.revokedAt).sort((a, b) => (a.expiresAt < b.expiresAt ? -1 : 1));
+  const expiring = consents.filter((c) => c.expiresAt <= addDays(now.today, 30));
+  const done = async (r) => { const x = await run('treatment.followUp', { id: r.id }); if (x.abort) toast(x.error, 'error'); else toast('Marked as followed up'); };
+  const tabs = [...(seeNotes ? [{ id: 'follow', label: `Follow-ups (${follow.length})` }, { id: 'clients', label: `On a programme (${onProgramme.length})` }] : []), { id: 'consent', label: `Consent${missing.length + expiring.length ? ` (${missing.length + expiring.length} to sort)` : ''}` }];
+  const cur = tabs.some((t) => t.id === tab) ? tab : tabs[0].id;
+  return (
+    <section className="dx-card">
+      <div className="dx-card-head">
+        <div><div className="dx-title"><FileText size={16} />Treatment records</div><div className="dx-sub">Consent forms, progress notes and follow-ups. Only the clinical team and managers see the notes.</div></div>
+        <div className="row" style={{ gap: 6 }}>
+          <button className="btn sm" onClick={() => setConsent({})}><ClipboardSignature size={14} />Record consent</button>
+          {keep && <button className="btn sm primary" onClick={() => setNote({})}><Plus size={14} />Progress note</button>}
+        </div>
+      </div>
+      <div className="quick">{tabs.map((t) => <button key={t.id} className={`chip ${cur === t.id ? 'on' : ''}`} onClick={() => setTab(t.id)}>{t.label}</button>)}</div>
+      <div className="cx-rows">
+        {cur === 'follow' && (follow.length ? follow.map((r) => (
+          <div key={r.id} className="cx-row">
+            <div className="grow"><b><Link to={`/clients?id=${r.clientId}`}>{C[r.clientId]?.name ?? 'Client'}</Link></b><small>{PROGRAMMES[r.programme]} · last seen {fmtDate(r.date, { day: 'numeric', month: 'short' })}{S[r.serviceId] ? ` · ${S[r.serviceId].name}` : ''}</small></div>
+            <span className={`cx-tag ${r.followUpOn < now.today ? 'bad' : r.followUpOn === now.today ? 'warn' : 'info'}`}>{r.followUpOn < now.today ? `Overdue since ${fmtDate(r.followUpOn, { day: 'numeric', month: 'short' })}` : r.followUpOn === now.today ? 'Today' : fmtDate(r.followUpOn, { weekday: 'short', day: 'numeric', month: 'short' })}</span>
+            {C[r.clientId]?.phone && <a className="btn xs" href={`tel:${C[r.clientId].phone.replace(/\s/g, '')}`}>Call</a>}
+            {keep && <button className="btn xs" onClick={() => setNote({ clientId: r.clientId, programme: r.programme })}>Add note</button>}
+            {keep && <button className="btn xs primary" onClick={() => done(r)}><Check size={12} />Done</button>}
+          </div>
+        )) : <p className="small muted">No follow-ups due this week.</p>)}
+        {cur === 'clients' && (onProgramme.length ? onProgramme.map((r) => {
+          const t = weightTrend(r.clientId);
+          return (
+            <div key={r.clientId} className="cx-row">
+              <div className="grow"><b><Link to={`/clients?id=${r.clientId}`}>{C[r.clientId]?.name ?? 'Client'}</Link></b><small>{PROGRAMMES[r.programme]} · {records.filter((x) => x.clientId === r.clientId).length} notes · last {fmtDate(r.date, { day: 'numeric', month: 'short' })}</small></div>
+              {t != null && <span className={`cx-tag ${t > 0 ? 'good' : 'warn'}`}><Scale size={12} />{t > 0 ? `−${t.toFixed(1)} kg` : `+${Math.abs(t).toFixed(1)} kg`}</span>}
+              {r.followUpOn && !r.followUpDone && <span className="cx-tag info">Next {fmtDate(r.followUpOn, { day: 'numeric', month: 'short' })}</span>}
+            </div>
+          );
+        }) : <p className="small muted">No progress notes yet.</p>)}
+        {cur === 'consent' && <>
+          {missing.map((b) => (
+            <div key={b.id} className="cx-row">
+              <div className="grow"><b>{C[b.clientId]?.name ?? 'Client'}</b><small>{S[b.serviceId]?.name} · {b.date === now.today ? 'today' : fmtDate(b.date, { weekday: 'short', day: 'numeric' })} {fmtTime(b.start)}</small></div>
+              <span className="cx-tag bad"><ShieldAlert size={12} />No {CONSENT_FORMS[consentFormFor(S[b.serviceId])].toLowerCase()}</span>
+              <button className="btn xs primary" onClick={() => setConsent({ clientId: b.clientId, form: consentFormFor(S[b.serviceId]) })}>Record</button>
+            </div>
+          ))}
+          {consents.slice(0, 30).map((c) => { const st = consentState(c, now.today); return (
+            <div key={c.id} className="cx-row">
+              <div className="grow"><b>{C[c.clientId]?.name ?? 'Client'}</b><small>{CONSENT_FORMS[c.form]} · signed {fmtDate(c.signedAt, { day: 'numeric', month: 'short', year: 'numeric' })}</small></div>
+              <span className={`cx-tag ${st.tone === 'critical' ? 'bad' : st.tone === 'warn' ? 'warn' : 'good'}`}>{st.label}</span>
+              {st.tone !== 'good' && <button className="btn xs" onClick={() => setConsent({ clientId: c.clientId, form: c.form })}>Renew</button>}
+            </div>
+          ); })}
+          {!missing.length && !consents.length && <p className="small muted">No consent forms recorded yet.</p>}
+        </>}
+      </div>
+      {note && <TreatmentModal clientId={note.clientId} programme={note.programme ?? 'iv'} onClose={() => setNote(null)} />}
+      {consent && <ConsentModal clientId={consent.clientId} form={consent.form ?? 'iv'} onClose={() => setConsent(null)} />}
+    </section>
   );
 }

@@ -4,12 +4,11 @@ import {
   ArrowLeft, ArrowRight, BadgeCheck, Briefcase, ChevronDown, Eye, EyeOff, KeyRound, Loader2, Lock, Mail, MailCheck, MessageSquare, Phone, User,
 } from 'lucide-react';
 import { useStore } from '../store/store';
-import { ROLES } from '../lib/permissions';
+import { REQUEST_ROLES, ROLES } from '../lib/permissions';
 import SpaArt from '../components/SpaArt';
 
 const SAVED = 'rjv-login'; // { remember, email } — the email only, never the password
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const REQUEST_ROLES = ['frontdesk', 'therapist', 'attendant', 'inventory', 'accountant', 'manager'];
 
 function readSaved() {
   try { return JSON.parse(localStorage.getItem(SAVED) || '{}'); } catch { return {}; }
@@ -38,7 +37,7 @@ export default function Login() {
     fetch('/api/config').then((r) => r.json()).then(setConfig).catch(() => setOffline(true));
   }, []);
 
-  const go = (v) => { setView(v); window.scrollTo({ top: 0, behavior: 'smooth' }); };
+  const go = (v) => { setView(v); window.scrollTo(0, 0); };
   const branch = config?.branch ? config.branch.replace(/^Rejuvenating Spa\s*—\s*/, '') : '';
 
   return (
@@ -46,8 +45,8 @@ export default function Login() {
       <aside className="au-art">
         <Brand />
         <div className="au-art-copy">
-          <h2>One brand. Five branches. One workspace.</h2>
-          <p>Derma Aesthetics, the Skincare Kitchen, Rejuvenating Spa, the Dental Clinic and the Skin Institute, all in one calm place.</p>
+          <h2>One brand. Every branch. One workspace.</h2>
+          <p>Derma Aesthetics, the Skincare Kitchen, Rejuvenating Spa and the Dental Clinic, all in one calm place.</p>
         </div>
         <SpaArt className="au-illustration" />
       </aside>
@@ -55,7 +54,7 @@ export default function Login() {
       <main className="au-panel">
         <div className="au-mobile-brand"><Brand /></div>
         <div className="au-card" key={view}>
-          {offline && <div className="au-alert error" role="alert">Can’t reach the server. Is it running?</div>}
+          {offline && <div className="au-alert info" role="status">No connection right now. If you’ve signed in on this device before, you can still sign in and work offline.</div>}
           {view === 'signin' && <SignIn email={email} setEmail={setEmail} notice={notice} config={config} onRequest={() => go('request')} onForgot={() => go('forgot')} />}
           {view === 'request' && <RequestAccess onBack={() => go('signin')} onSent={(e) => { setSent({ kind: 'request', email: e }); setEmail(e); go('sent'); }} />}
           {view === 'forgot' && <Forgot initial={email} onBack={() => go('signin')} onSent={(e) => { setSent({ kind: 'forgot', email: e }); go('sent'); }} />}

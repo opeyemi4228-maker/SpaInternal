@@ -6,7 +6,7 @@
 import { nowTs } from '../lib/clock.js';
 import { uid, naira, addDays } from '../lib/format.js';
 import { can, access } from '../lib/permissions.js';
-import { LEAD_STAGES, LOST_REASONS, LEAD_SOURCES, isSeller, sellers, phoneKey, commissionLines, summarise, monthOf, PROC_CATEGORIES, minsOfDay, GRACE_MINS } from '../lib/sales.js';
+import { LEAD_STAGES, LOST_REASONS, LEAD_SOURCES, isSeller, sellers, activeOwner, nextAdvisor, phoneKey, commissionLines, summarise, monthOf, PROC_CATEGORIES, minsOfDay, GRACE_MINS } from '../lib/sales.js';
 import { shiftRecord } from '../lib/availability.js';
 
 const fail = (error) => ({ abort: true, error });
@@ -19,6 +19,22 @@ const lines = (v, max = 30) => (Array.isArray(v) ? v : String(v || '').split('\n
 const own = (u, cap) => access(u.role, cap) === 'own';
 const roleIn = (...roles) => (s, u) => (roles.includes(u.role) ? null : 'You don’t have permission to do that.');
 
+/** Give a new client their advisor: the one named, or the next in turn. */
+export function giveAdvisor(s, h, client, toId, reason) {
+  const to = isSeller(byId(s.staff, toId)) ? byId(s.staff, toId) : nextAdvisor(s);
+  client.ownerId = to?.id ?? null;
+  if (!to) return;
+  if (to.id !== toId) s.assignCursor = to.id;
+  logOwner(s, h, client.id, null, to.id, to.id === toId ? reason : 'Assigned in turn');
+}
+/** Someone stopped selling: their clients wait for a new advisor and their open leads are freed. */
+export function releaseBook(s, h, st) {
+  let n = 0;
+  for (const c of s.clients) if (c.ownerId === st.id) { logOwner(s, h, c.id, st.id, null, `${st.name} no longer sells`); c.ownerId = null; n += 1; }
+  for (const l of s.leads || []) if (l.ownerId === st.id && OPEN(l)) { l.history.push({ stage: l.stage, ts: nowTs(), by: h.user.id, note: `${st.name} no longer sells` }); l.ownerId = null; }
+  if (n) h.audit('client.release', st.name, `${n} clients`, 'waiting for a new advisor');
+  return n;
+}
 function logOwner(s, h, clientId, from, to, reason) {
   (s.ownershipLog ||= []).unshift({ id: uid('ow'), clientId, from: from ?? null, to: to ?? null, reason, by: h.user.id, ts: nowTs() });
   if (s.ownershipLog.length > 3000) s.ownershipLog.length = 3000;
@@ -59,11 +75,9 @@ export const ESB_ACTIONS = {
     run: (s, h) => {
       const team = sellers(s);
       if (!team.length) return fail('There are no active client advisors.');
-      const open = s.clients.filter((c) => !c.ownerId);
+      const open = s.clients.filter((c) => !activeOwner(s, c));
       if (!open.length) return fail('Every client already has an advisor.');
-      let i = Math.max(0, team.findIndex((x) => x.id === s.assignCursor) + 1);
-      for (const c of open) { const to = team[i % team.length].id; logOwner(s, h, c.id, null, to, 'Auto-assigned (round robin)'); c.ownerId = to; i += 1; }
-      s.assignCursor = team[(i - 1) % team.length].id;
+      for (const c of open) giveAdvisor(s, h, c, null);
       h.audit('client.autoAssign', `${open.length} clients`, '—', 'round robin');
       return { count: open.length };
     },
@@ -146,9 +160,10 @@ export const ESB_ACTIONS = {
       const existing = s.clients.find((c) => phoneKey(c.phone) === phoneKey(l.phone));
       if (existing) return fail(`${existing.name} is already a client${existing.ownerId ? ` of ${name(s, existing.ownerId)}` : ''}.`);
       const owner = l.ownerId || (h.user.role === 'sales' ? h.user.id : null);
-      const c = { id: uid('cl'), name: l.name, phone: l.phone, email: l.email, gender: '', birthday: '', createdAt: h.now.today, source: l.source, tags: [], loyaltyPoints: 0, noShows: 0, intake: null, preferences: {}, marketing: { whatsapp: true, sms: false, email: !!l.email }, conditions: [], allergies: [], notes: l.concern, ownerId: owner };
+      const c = { id: uid('cl'), name: l.name, phone: l.phone, email: l.email, gender: '', birthday: '', createdAt: h.now.today, source: l.source, tags: [], loyaltyPoints: 0, noShows: 0, intake: null, preferences: {}, marketing: { whatsapp: true, sms: false, email: !!l.email }, conditions: [], allergies: [], notes: l.concern, ownerId: null };
       s.clients.push(c);
-      if (owner) logOwner(s, h, c.id, null, owner, `Converted from lead (${l.source})`);
+      giveAdvisor(s, h, c, owner, `Converted from lead (${l.source})`);
+      l.ownerId ||= c.ownerId;
       l.clientId = c.id;
       if (OPEN(l)) { l.stage = l.stage === 'new' || l.stage === 'contacted' ? 'booked' : l.stage; }
       l.history.push({ stage: l.stage, ts: nowTs(), by: h.user.id, note: 'Became a client' });

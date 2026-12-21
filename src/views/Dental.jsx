@@ -1,8 +1,9 @@
 'use client';
 import { useState } from 'react';
-import { Check, CheckCircle2, Mail, PartyPopper, Phone, Plus, Save, Smile, Stethoscope, Trash2, UserPlus, Wrench } from 'lucide-react';
-import { useStore } from '../store/store';
+import { CalendarPlus, Check, CheckCircle2, ClipboardList, FolderOpen, Mail, PartyPopper, Phone, Plus, Save, Smile, Stethoscope, Trash2, UserPlus, Wrench, X } from 'lucide-react';
+import { useStore, useLookups } from '../store/store';
 import { Locked, Modal } from '../components/ui';
+import { ClientPicker, NewBookingModal } from '../components/booking';
 import { Ring } from '../components/dash';
 import { fmtDate, naira } from '../lib/format';
 import { access, can } from '../lib/permissions';
@@ -11,13 +12,16 @@ const STAGES = [['applied', 'Applied'], ['interview', 'Interview'], ['offer', 'O
 const NEXT = { applied: 'interview', interview: 'offer', offer: 'hired' };
 
 export default function Dental() {
-  const { state, role, run, toast } = useStore();
+  const { state, role, user, run, toast } = useStore();
   const [task, setTask] = useState('');
   const [cand, setCand] = useState(null);
   const [opening, setOpening] = useState(false);
-  if (!can(role, 'dental')) return <Locked what="the Dental Clinic" />;
+  const manage = can(role, 'dental');
+  const records = can(role, 'dentalRecords') && (role !== 'therapist' || (user.skills || []).includes('dental'));
+  if (!manage && !records) return <Locked what="the Dental Clinic" />;
   const b = state.branches?.find((x) => x.id === 'br_dental');
   if (!b) return <Locked what="the Dental Clinic" />;
+  if (!manage) return <div className="cx"><header className="cx-head"><div><h1 className="cx-title">Dental Clinic</h1><p className="cx-lede">{b.status === 'open' ? `Open since ${fmtDate(b.openedAt)}.` : 'Opening soon. Take patient details and appointment requests now so the clinic starts on the system from day one.'}</p></div></header><Patients b={b} /></div>;
   const editable = access(role, 'dental') === 'full';
   const owner = can(role, 'settings');
   const tasks = b.launch || [];
@@ -41,6 +45,8 @@ export default function Dental() {
         </div>
         {!open && owner && <button className="btn primary" disabled={!dentist} title={dentist ? '' : 'Hire a dentist first'} onClick={() => setOpening(true)}><PartyPopper size={16} />Open the clinic</button>}
       </header>
+
+      {records && <Patients b={b} />}
 
       <div className="esb-hero">
         <section className="dx-card">
@@ -117,7 +123,7 @@ export default function Dental() {
           footer={<><button className="btn" onClick={() => setOpening(false)}>Not yet</button><button className="btn primary" onClick={async () => { const r = await run('branch.open', { id: b.id }); if (r.abort) return toast(r.error, 'error'); toast('The Dental Clinic is open 🎉'); setOpening(false); }}><PartyPopper size={15} />Open now</button></>}>
           <div className="stack" style={{ gap: 10 }}>
             <div className="callout info small">{tasks.length - done ? `${tasks.length - done} checklist task${tasks.length - done > 1 ? 's are' : ' is'} still open. You can keep working on them after opening.` : 'Every launch task is done.'}</div>
-            <div className="small">Dentist: <b>{dentist?.name}</b> · {(b.planned || []).length} treatments · a "Dental Surgery" room is added.</div>
+            <div className="small">Dentist: <b>{dentist?.name}</b> gets a staff account (set their password in Settings → Users & roles) · {(b.planned || []).length} treatments · a "Dental Surgery" room is added. {(state.dentalRequests || []).filter((r) => r.status === 'waiting').length} waiting patients can then be booked.</div>
           </div>
         </Modal>
       )}
@@ -182,6 +188,110 @@ function CandidateModal({ c, onClose }) {
         <div className="field"><label htmlFor="rc-l">Licence number (optional)</label><input id="rc-l" className="input" value={f.licence} onChange={set('licence')} /></div>
         <div className="field"><label htmlFor="rc-i">Interview date (optional)</label><input id="rc-i" className="input" type="date" value={f.interviewAt} onChange={set('interviewAt')} /></div>
         <div className="field full"><label htmlFor="rc-o">Notes</label><textarea id="rc-o" className="textarea" value={f.note} onChange={set('note')} placeholder="Experience, expected salary, availability…" /></div>
+      </div>
+    </Modal>
+  );
+}
+
+const TIME = { morning: 'Mornings', afternoon: 'Afternoons', evening: 'Evenings', any: 'Any time' };
+
+/** Patient files and appointment requests, ready before the clinic opens. */
+function Patients({ b }) {
+  const { state, role, run, toast } = useStore();
+  const L = useLookups();
+  const [file, setFile] = useState(null);
+  const [req, setReq] = useState(false);
+  const [book, setBook] = useState(null);
+  const open = b.status === 'open';
+  const editable = ['full'].includes(access(role, 'dentalRecords'));
+  const editFiles = editable || (role === 'therapist');
+  const files = state.dentalFiles || [];
+  const requests = (state.dentalRequests || []).filter((r) => r.status === 'waiting');
+  const planned = (id) => (b.planned || []).find((p) => p.id === id);
+  const svcFor = (r) => state.services.find((x) => x.id === `sv_dental_${r.plannedId}`);
+  const setStatus = async (r, status, bookingId) => { const x = await run('dentalRequest.status', { id: r.id, status, bookingId }); if (x.abort) toast(x.error, 'error'); else toast(status === 'booked' ? 'Booked · request closed' : 'Request removed'); };
+  return (
+    <div className="esb-hero">
+      <section className="dx-card">
+        <div className="dx-card-head">
+          <div><div className="dx-title"><ClipboardList size={16} />Appointment requests</div><div className="dx-sub">{open ? 'Book each patient into the calendar.' : 'Patients waiting for opening day. Book them as soon as the clinic opens.'}</div></div>
+          {editable && <button className="btn sm primary" onClick={() => setReq(true)}><Plus size={14} />Add request</button>}
+        </div>
+        <div className="cx-rows">
+          {requests.map((r) => (
+            <div key={r.id} className="cx-row">
+              <div className="grow"><b>{L.client[r.clientId]?.name ?? 'Patient'}</b><small>{planned(r.plannedId)?.name ?? 'Treatment'} · {TIME[r.timeOfDay] ?? 'Any time'}{r.preferredDate ? ` · from ${fmtDate(r.preferredDate, { day: 'numeric', month: 'short' })}` : ''}{r.note ? ` · ${r.note}` : ''}</small></div>
+              {L.client[r.clientId]?.phone && <a className="cx-iconbtn" style={{ width: 28, height: 28 }} href={`tel:${L.client[r.clientId].phone.replace(/\s/g, '')}`} aria-label="Call"><Phone size={12} /></a>}
+              {editable && open && svcFor(r) && <button className="btn xs primary" onClick={() => setBook(r)}><CalendarPlus size={12} />Book</button>}
+              {editable && <button className="cx-x" aria-label="Remove request" onClick={() => setStatus(r, 'cancelled')}><X size={13} /></button>}
+            </div>
+          ))}
+          {!requests.length && <p className="small muted">No patients waiting.</p>}
+        </div>
+      </section>
+      <section className="dx-card">
+        <div className="dx-card-head">
+          <div><div className="dx-title"><FolderOpen size={16} />Patient files</div><div className="dx-sub">Medical and dental history, kept with the client’s profile.</div></div>
+          {editFiles && <button className="btn sm" onClick={() => setFile({})}><Plus size={14} />New file</button>}
+        </div>
+        <div className="cx-rows">
+          {files.map((f) => (
+            <div key={f.id} className="cx-row" role="button" tabIndex={0} style={{ cursor: 'pointer' }} onClick={() => setFile(f)} onKeyDown={(e) => e.key === 'Enter' && setFile(f)}>
+              <span className="cx-glyph sm" style={{ '--c': 'var(--cat-5)' }}><Smile size={15} /></span>
+              <div className="grow"><b>{L.client[f.clientId]?.name ?? 'Patient'}</b><small>{f.concerns || 'No concerns noted'}</small></div>
+              <small className="muted">{fmtDate(f.createdAt, { day: 'numeric', month: 'short' })}</small>
+            </div>
+          ))}
+          {!files.length && <p className="small muted">No patient files yet.</p>}
+        </div>
+      </section>
+      {file && <DentalFileModal file={file.id ? file : null} readOnly={!editFiles || !!file.limited} onClose={() => setFile(null)} />}
+      {req && <RequestModal b={b} onClose={() => setReq(false)} />}
+      {book && <NewBookingModal initial={{ clientId: book.clientId, serviceId: svcFor(book)?.id, date: book.preferredDate ?? undefined }} onClose={() => setBook(null)} onCreated={(bk) => bk && setStatus(book, 'booked', bk.id)} />}
+    </div>
+  );
+}
+
+function DentalFileModal({ file, readOnly, onClose }) {
+  const { run, toast } = useStore();
+  const L = useLookups();
+  const [clientId, setClientId] = useState(file?.clientId ?? '');
+  const [f, setF] = useState({ concerns: file?.concerns ?? '', dentalHistory: file?.dentalHistory ?? '', lastDentalVisit: file?.lastDentalVisit ?? '', medicalHistory: file?.medicalHistory ?? '', medications: file?.medications ?? '', notes: file?.notes ?? '' });
+  const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
+  const save = async () => { const r = await run('dentalFile.save', { clientId, fields: f }); if (r.abort) return toast(r.error, 'error'); toast('Patient file saved'); onClose(); };
+  const field = (k, label, rows = 2, ph = '') => <div className="field full"><label htmlFor={`dfm-${k}`}>{label}</label>{readOnly ? <p className="small" style={{ margin: 0 }}>{f[k] || '—'}</p> : <textarea id={`dfm-${k}`} className="textarea" rows={rows} value={f[k]} onChange={set(k)} placeholder={ph} />}</div>;
+  return (
+    <Modal title={file ? `Dental file · ${L.client[file.clientId]?.name ?? ''}` : 'New patient file'} sub="Medical details are visible only to the dental team and managers." onClose={onClose}
+      footer={<><button className="btn" onClick={onClose}>{readOnly ? 'Close' : 'Cancel'}</button>{!readOnly && <button className="btn primary" disabled={!clientId} onClick={save}><Save size={15} />Save file</button>}</>}>
+      <div className="form-grid">
+        {!file && <div className="full"><ClientPicker label="Patient" value={clientId} onChange={setClientId} /></div>}
+        {field('concerns', 'What they want help with', 2, 'e.g. Sensitive teeth, wants a check-up')}
+        {field('dentalHistory', 'Dental history', 2, 'Past treatments, braces, extractions…')}
+        <div className="field"><label htmlFor="dfm-l">Last dentist visit</label>{readOnly ? <p className="small" style={{ margin: 0 }}>{f.lastDentalVisit || '—'}</p> : <input id="dfm-l" className="input" value={f.lastDentalVisit} onChange={set('lastDentalVisit')} placeholder="e.g. 2024" />}</div>
+        {!file?.limited && <>
+          {field('medicalHistory', 'Medical history', 2, 'Heart conditions, diabetes, pregnancy, bleeding problems…')}
+          {field('medications', 'Medications and allergies', 2)}
+          {field('notes', 'Notes', 2)}
+        </>}
+      </div>
+    </Modal>
+  );
+}
+
+function RequestModal({ b, onClose }) {
+  const { run, toast, now } = useStore();
+  const [clientId, setClientId] = useState('');
+  const [f, setF] = useState({ plannedId: b.planned?.[0]?.id ?? '', timeOfDay: 'any', preferredDate: '', note: '' });
+  const save = async () => { const r = await run('dentalRequest.save', { clientId, ...f }); if (r.abort) return toast(r.error, 'error'); toast('Request added'); onClose(); };
+  return (
+    <Modal title="Appointment request" sub={b.status === 'open' ? '' : 'The patient is booked as soon as the clinic opens.'} onClose={onClose}
+      footer={<><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={!clientId || !f.plannedId} onClick={save}>Add request</button></>}>
+      <div className="form-grid">
+        <div className="full"><ClientPicker label="Patient" value={clientId} onChange={setClientId} /></div>
+        <div className="field"><label htmlFor="rq-t">Treatment</label><select id="rq-t" className="select" value={f.plannedId} onChange={(e) => setF({ ...f, plannedId: e.target.value })}>{(b.planned || []).map((p) => <option key={p.id} value={p.id}>{p.name} · {naira(p.price)}</option>)}</select></div>
+        <div className="field"><label htmlFor="rq-w">Best time</label><select id="rq-w" className="select" value={f.timeOfDay} onChange={(e) => setF({ ...f, timeOfDay: e.target.value })}>{Object.entries(TIME).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></div>
+        <div className="field"><label htmlFor="rq-d">Earliest date (optional)</label><input id="rq-d" className="input" type="date" min={now.today} value={f.preferredDate} onChange={(e) => setF({ ...f, preferredDate: e.target.value })} /></div>
+        <div className="field full"><label htmlFor="rq-n">Note</label><input id="rq-n" className="input" value={f.note} onChange={(e) => setF({ ...f, note: e.target.value })} /></div>
       </div>
     </Modal>
   );

@@ -12,6 +12,7 @@ import { BranchPills, Pills, SearchBox, Stepper, daysCover, downloadCsv, product
 import { branchColor, useBranchFilter, useBranches } from '../lib/brand';
 import { addDays, diffDays, fmtDate, fmtDateTime, naira, num, sum } from '../lib/format';
 import { access } from '../lib/permissions';
+import { openWhatsApp, waNumber } from '../lib/whatsapp';
 
 const TYPE = { retail: 'Retail', backbar: 'Back-bar', consumable: 'Consumable' };
 const TYPE_COLOR = { retail: 'var(--cat-1)', backbar: 'var(--cat-5)', consumable: 'var(--cat-2)' };
@@ -361,7 +362,8 @@ function PODrawer({ id, editable, onClose }) {
       footer={editable && <>
         {po.status === 'draft' && <button className="btn danger" onClick={() => act('po.discard', `${po.number} discarded`)}><Trash2 size={14} />Discard</button>}
         <span style={{ marginLeft: 'auto' }} />
-        {po.status === 'draft' && (manager ? <button className="btn primary" onClick={() => act('po.approve', `${po.number} approved and sent to ${sup?.name}`)}><Send size={14} />Approve & send</button> : <span className="cx-tag warn">Waiting for a manager to approve</span>)}
+        {po.status === 'draft' && (manager ? <button className="btn primary" onClick={() => act('po.approve', `${po.number} approved. Now send it to ${sup?.name}.`)}><Check size={14} />Approve order</button> : <span className="cx-tag warn">Waiting for a manager to approve</span>)}
+        {['sent', 'partial'].includes(po.status) && waNumber(sup?.phone) && <button className="btn" onClick={() => openWhatsApp(sup.phone, `Hello ${sup.name}, please supply for ESB Brand, order ${po.number}:\n${po.items.map((i) => `• ${L.product[i.productId]?.name} × ${i.qty}`).join('\n')}`)}><Send size={14} />WhatsApp supplier</button>}
         {['sent', 'partial'].includes(po.status) && <button className="btn primary" onClick={() => setReceive(true)}><PackageCheck size={15} />Receive delivery</button>}
       </>}>
       <div className="stack" style={{ gap: 18 }}>
