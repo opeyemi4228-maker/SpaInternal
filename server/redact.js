@@ -22,7 +22,13 @@ function hiddenCollection(coll, role) {
     case 'orders': return !can(role, 'orders');
     case 'purchaseOrders':
     case 'stockMoves': return !can(role, 'inventory');
-    case 'sales': return role === 'attendant';
+    case 'sales': return role === 'attendant' || role === 'hr';
+    case 'leads': return !can(role, 'leads');
+    case 'ownershipLog': return !(can(role, 'ownership') || role === 'sales');
+    case 'commissionPeriods':
+    case 'targets': return !(can(role, 'commissions') || can(role, 'commissionRun'));
+    case 'procedures': return !can(role, 'procedures');
+    case 'attendance': return !can(role, 'attendance');
     case 'sessions': return true;
     case 'accessRequests': return !can(role, 'settings');
     case 'students': return !can(role, 'institute');
@@ -35,6 +41,7 @@ function hiddenCollection(coll, role) {
 /** Per-user context computed once per broadcast. */
 export function viewContext(state, user) {
   const ctx = { user, role: user.role };
+  if (user.role === 'sales') ctx.ownClients = new Set(state.clients.filter((c) => c.ownerId === user.id).map((c) => c.id)); // their client book
   if (user.role === 'therapist') {
     ctx.ownClients = new Set();
     for (const b of state.bookings) if (b.staffId === user.id) ctx.ownClients.add(b.clientId);
@@ -46,7 +53,7 @@ function limitedClient(c) {
   return {
     id: c.id, name: c.name, gender: c.gender, tags: c.tags, createdAt: c.createdAt, source: c.source,
     preferences: c.preferences, intake: c.intake, loyaltyPoints: c.loyaltyPoints, noShows: c.noShows,
-    phone: '', email: '', birthday: '', notes: '', conditions: [], allergies: [], marketing: {}, limited: true,
+    ownerId: c.ownerId ?? null, phone: '', email: '', birthday: '', notes: '', conditions: [], allergies: [], marketing: {}, limited: true,
   };
 }
 
@@ -57,6 +64,7 @@ export function viewEntity(coll, e, ctx) {
       const out = { ...e };
       for (const k of SECRET_STAFF) delete out[k];
       if (role === 'owner') out.hasPin = !!e.pinHash;
+      if (!['owner', 'hr', 'manager'].includes(role) && e.id !== user.id) delete out.hr; // HR record: HR, managers and the person
       return out;
     }
     case 'clients': {
@@ -71,6 +79,7 @@ export function viewEntity(coll, e, ctx) {
       return { ...e, notes: '', treatmentNotes: '' };
     }
     case 'sales': {
+      if (role === 'sales') return ctx.ownClients?.has(e.clientId) || e.sellerId === user.id || e.credit?.some((c) => c.staffId === user.id) ? e : null;
       if (role === 'therapist') return e.items.some((l) => l.staffId === user.id) || e.tipStaffId === user.id ? e : null;
       return e;
     }
@@ -84,6 +93,16 @@ export function viewEntity(coll, e, ctx) {
       return out;
     }
     case 'tasks': return canSeeTask(e, user) ? e : null; // your own work, or everything for managers
+    case 'orders': return role === 'sales' && !ctx.ownClients?.has(e.clientId) ? null : e;
+    case 'leads': return access(role, 'leads') === 'own' && e.ownerId !== user.id ? null : e;
+    case 'ownershipLog': return role === 'sales' && e.to !== user.id && e.from !== user.id ? null : e;
+    case 'attendance': return access(role, 'attendance') === 'own' && e.staffId !== user.id ? null : e;
+    case 'targets': return access(role, 'commissions') === 'full' || can(role, 'commissionRun') || e.staffId === user.id ? e : null;
+    case 'commissionPeriods': {
+      if (access(role, 'commissions') === 'full' || can(role, 'commissionRun')) return e;
+      const mine = (x) => x.staffId === user.id;
+      return { ...e, totals: e.totals ? { [user.id]: e.totals[user.id] ?? 0 } : null, adjustments: (e.adjustments || []).filter(mine), queries: (e.queries || []).filter(mine) };
+    }
     case 'leaveRequests':
     case 'swaps': {
       if (can(role, 'approve')) return e;

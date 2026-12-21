@@ -14,6 +14,7 @@ import { nowTs } from '../lib/clock.js';
 import { validate, findSlots, shiftRecord } from '../lib/availability.js';
 import { uid, fmtTime, naira, addDays, diffDays, isoDate } from '../lib/format.js';
 import { access, can } from '../lib/permissions.js';
+import { ESB_ACTIONS } from './actionsEsb.js';
 import { PRIORITY, REPEAT, canSeeTask, dayLabel, isOpen, managesTasks, nextDue, timeToMins } from '../lib/tasks.js';
 
 const fail = (error) => ({ abort: true, error });
@@ -213,7 +214,9 @@ export function checkout(s, h, a) {
   const rec = {
     id: uid('sa'), receipt: `RC-${Math.max(20500, ...s.sales.map((x) => Number(x.receipt.slice(3)) || 0)) + 1}`,
     date: h.now.today, ts: nowTs(), cashierId: h.user.id, channel: 'desk', refunded: 0, rebooked: false,
-    clientId: client?.id ?? null, items: bill.lines, subtotal: bill.subtotal, discount: bill.discount, discountPct: bill.discountPct, promo: bill.promo?.code ?? null,
+    clientId: client?.id ?? null, ownerId: client?.ownerId ?? null,
+    sellerId: byId(s.staff, a.sellerId)?.role === 'sales' ? a.sellerId : h.user.role === 'sales' ? h.user.id : client?.ownerId ?? null,
+    items: bill.lines, subtotal: bill.subtotal, discount: bill.discount, discountPct: bill.discountPct, promo: bill.promo?.code ?? null,
     discountApprovedBy: h.approvedBy ?? null, vat: bill.vat, tip: bill.tip, tipStaffId: bill.lines.find((l) => l.staffId)?.staffId ?? null, total: bill.total,
     payments: [...(bill.deposit ? [{ method: 'online', amount: bill.deposit }] : []), ...paid.filter((p) => p.amount > 0)],
   };
@@ -359,6 +362,7 @@ function finishTask(s, h, t) {
    The registry
    ==================================================================== */
 export const ACTIONS = {
+  ...ESB_ACTIONS, // sales & ownership, commissions, procedures, ERM (actionsEsb.js)
   /* ---- Bookings ---- */
   'booking.create': { cap: 'bookings', run: (s, h, a) => createBooking(s, h, a) },
   'booking.createGroup': {
@@ -455,6 +459,7 @@ export const ACTIONS = {
       if (!(amount > 0) || amount > max) return fail(`Refund must be between ₦1 and ${naira(max)}.`);
       sale.refunded = (sale.refunded || 0) + amount;
       sale.refundReason = str(a.reason, 80);
+      (sale.refunds ||= []).push({ amount, date: h.now.today, by: h.user.id }); // commission is clawed back in this month
       h.audit('sale.refund', sale.receipt, naira(sale.total), `Refunded ${naira(amount)} · ${sale.refundReason}${h.approvedBy ? ` · approved by ${staffName(s, h.approvedBy)}` : ''}`);
       return {};
     },
@@ -489,10 +494,10 @@ export const ACTIONS = {
       const email = str(f.email, 120).toLowerCase();
       if (email && !/^\S+@\S+\.\S+$/.test(email)) return fail('Enter a valid email address.');
       const dupe = s.clients.find((c) => c.id !== a.id && (c.phone.replace(/\D/g, '').endsWith(digits.slice(-10)) || (email && c.email === email)));
-      if (dupe) return fail(`${dupe.name} already has this phone number or email.`);
+      if (dupe) return fail(`${dupe.name} already has this phone number or email${dupe.ownerId ? ` (client of ${staffName(s, dupe.ownerId)})` : ''}.`);
       let c = a.id ? byId(s.clients, a.id) : null;
       if (a.id && !c) return fail('Client not found.');
-      if (!c) { c = { id: uid('cl'), createdAt: h.now.today, source: str(f.source || 'Front desk', 30), tags: [], loyaltyPoints: 0, noShows: 0, intake: null, preferences: {}, marketing: {}, conditions: [], allergies: [], notes: '' }; s.clients.push(c); }
+      if (!c) { c = { id: uid('cl'), createdAt: h.now.today, source: str(f.source || 'Front desk', 30), tags: [], loyaltyPoints: 0, noShows: 0, intake: null, preferences: {}, marketing: {}, conditions: [], allergies: [], notes: '' }; s.clients.push(c); c.ownerId = h.user.role === 'sales' ? h.user.id : null; if (c.ownerId) (s.ownershipLog ||= []).unshift({ id: uid('ow'), clientId: c.id, from: null, to: c.ownerId, reason: 'Registered the client', by: h.user.id, ts: nowTs() }); }
       const list = (v) => (Array.isArray(v) ? v : String(v || '').split(',')).map((x) => str(x, 60)).filter(Boolean);
       Object.assign(c, { name, phone: str(f.phone, 30), email, gender: str(f.gender, 10), birthday: /^\d{2}-\d{2}$/.test(f.birthday || '') ? f.birthday : '', notes: str(f.notes, 500) });
       if (f.allergies !== undefined) c.allergies = list(f.allergies);

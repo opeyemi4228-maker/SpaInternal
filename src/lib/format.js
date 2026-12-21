@@ -1,7 +1,7 @@
 export const naira = (n, opts = {}) => {
   const v = Math.round(Number(n) || 0);
   if (opts.compact && Math.abs(v) >= 1000) {
-    if (Math.abs(v) >= 1_000_000) return `₦${(v / 1_000_000).toFixed(v % 1_000_000 === 0 ? 0 : 2).replace(/\.?0+$/, '')}m`;
+    if (Math.abs(v) >= 1_000_000) return `₦${(v / 1_000_000).toFixed(2).replace(/\.?0+$/, '')}m`;
     return `₦${(v / 1000).toFixed(v % 1000 === 0 ? 0 : 1).replace(/\.0$/, '')}k`;
   }
   return `₦${v.toLocaleString('en-NG')}`;

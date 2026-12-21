@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { NavLink, useLocation, useNavigate } from '../lib/router';
 import {
   LayoutDashboard, CalendarDays, ConciergeBell, MessageCircle, Users, Package, ShoppingBag, UserCog, DoorOpen,
-  Sparkles, Gift, Megaphone, ListTodo, Building2, Syringe, FlaskConical, Smile, GraduationCap, BarChart3, Settings, Search, Moon, Sun, Bell, Menu, ChevronDown, ChevronRight, Clock, KeyRound, LogOut,
+  Sparkles, Gift, Megaphone, ListTodo, Handshake, Coins, BookOpenCheck, IdCard, Building2, Syringe, FlaskConical, Smile, GraduationCap, BarChart3, Settings, Search, Moon, Sun, Bell, Menu, ChevronDown, ChevronRight, Clock, KeyRound, LogOut,
 } from 'lucide-react';
 import { useStore, useLookups } from '../store/store';
 import { can } from '../lib/permissions';
@@ -27,6 +27,7 @@ export const NAV = [
     { to: '/inbox', label: 'WhatsApp Inbox', icon: MessageCircle, cap: 'inbox', badge: 'inbox' },
   ] },
   { group: 'Guests & sales', items: [
+    { to: '/sales', label: 'Sales & Clients', icon: Handshake, cap: 'leads' },
     { to: '/clients', label: 'Clients', icon: Users, cap: 'clients' },
     { to: '/orders', label: 'Online Orders', icon: ShoppingBag, cap: 'orders', badge: 'orders' },
     { to: '/memberships', label: 'Memberships & Gifts', icon: Gift, cap: 'memberships' },
@@ -34,6 +35,9 @@ export const NAV = [
   ] },
   { group: 'Operations', items: [
     { to: '/tasks', label: 'Tasks & Deadlines', icon: ListTodo, cap: 'tasks', badge: 'tasks' },
+    { to: '/people', label: 'People & HR', icon: IdCard, cap: 'attendance' },
+    { to: '/procedures', label: 'Procedure Library', icon: BookOpenCheck, cap: 'procedures' },
+    { to: '/commissions', label: 'Commissions', icon: Coins, cap: 'commissions', alt: 'commissionRun' },
     { to: '/staff', label: 'Staff & Rosters', icon: UserCog, cap: 'rosters', badge: 'staff' },
     { to: '/rooms', label: 'Rooms & Facilities', icon: DoorOpen, cap: 'rooms', badge: 'rooms' },
     { to: '/inventory', label: 'Inventory', icon: Package, cap: 'inventory', badge: 'stock' },
@@ -72,7 +76,7 @@ export default function Layout({ children }) {
           </div>
         </div>
         {NAV.map((g) => {
-          const items = g.items.filter((i) => !i.cap || can(role, i.cap));
+          const items = g.items.filter((i) => !i.cap || can(role, i.cap) || (i.alt && can(role, i.alt)));
           if (!items.length) return null;
           return (
             <nav key={g.group} className="nav-group">

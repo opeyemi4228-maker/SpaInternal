@@ -41,6 +41,8 @@ export default function Dashboard() {
   if (role === 'therapist') return <MyDay />;
   if (role === 'attendant') return <Navigate to="/rooms" replace />;
   if (role === 'inventory') return <Navigate to="/inventory" replace />;
+  if (role === 'sales') return <Navigate to="/sales" replace />;
+  if (role === 'hr') return <Navigate to="/people" replace />;
   return <OpsDashboard />;
 }
 

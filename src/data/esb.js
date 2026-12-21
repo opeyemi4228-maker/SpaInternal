@@ -6,6 +6,7 @@
  */
 import { addDays } from '../lib/format.js';
 import { migrateTasks } from './tasks.js';
+import { migrateEsb2 } from './esb2.js';
 
 export const BRAND = { name: 'ESB Brand', tagline: 'Skin, wellness and beauty under one brand' };
 
@@ -219,5 +220,7 @@ export function migrateEsb(s, { today, demo = true, staffSecret } = {}) {
   }
   // Tasks & deadlines
   if (migrateTasks(s, { today, demo })) changed = true;
+  // Sales & ownership, commissions, procedure library, ERM core
+  if (migrateEsb2(s, { today, demo, staffSecret })) changed = true;
   return changed;
 }

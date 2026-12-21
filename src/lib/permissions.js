@@ -6,6 +6,8 @@ export const ROLES = {
   attendant: { label: 'Spa Attendant', desc: 'Rooms, wet-area checks, checklists' },
   inventory: { label: 'Inventory Officer', desc: 'Stock, purchase orders, deliveries' },
   accountant: { label: 'Accountant', desc: 'Read-only finance, reports, exports' },
+  sales: { label: 'Client Advisor', desc: 'Own client book, leads, sales and commission' },
+  hr: { label: 'HR Manager', desc: 'Staff records, attendance, leave, certifications' },
 };
 
 /** Section 4.2 permission matrix. full | view | own | none */
@@ -37,7 +39,26 @@ const M = {
   institute:    { owner: 'full', manager: 'full', frontdesk: 'own', therapist: 'none', attendant: 'none', inventory: 'none', accountant: 'view' },
   /* Tasks & deadlines: full = give work to anyone and sign it off; own = your own tasks and to-dos */
   tasks:        { owner: 'full', manager: 'full', frontdesk: 'own', therapist: 'own', attendant: 'own', inventory: 'own', accountant: 'own' },
+  /* Internal Platform Specification §5–11 */
+  ownership:    { owner: 'full', manager: 'full', frontdesk: 'none', therapist: 'none', attendant: 'none', inventory: 'none', accountant: 'none' }, // assign / reassign client owners
+  leads:        { owner: 'full', manager: 'full', frontdesk: 'full', therapist: 'none', attendant: 'none', inventory: 'none', accountant: 'view' }, // pipeline
+  commissionRun:{ owner: 'full', manager: 'full', frontdesk: 'none', therapist: 'none', attendant: 'none', inventory: 'none', accountant: 'full' }, // close, approve, adjust, targets
+  procedures:   { owner: 'full', manager: 'full', frontdesk: 'view', therapist: 'view', attendant: 'view', inventory: 'view', accountant: 'none' }, // protocol library
+  hr:           { owner: 'full', manager: 'view', frontdesk: 'none', therapist: 'none', attendant: 'none', inventory: 'none', accountant: 'none' }, // staff records
+  attendance:   { owner: 'full', manager: 'full', frontdesk: 'own', therapist: 'own', attendant: 'own', inventory: 'own', accountant: 'own' }, // clock-in and exceptions
 };
+
+/* The two roles added by the specification, across every area (anything not listed is 'none'). */
+const NEW_ROLES = {
+  sales: {
+    calendar: 'view', bookings: 'full', clients: 'own', payments: 'full', catalog: 'view', commissions: 'own', rosters: 'own', memberships: 'full',
+    marketing: 'view', derma: 'view', tasks: 'own', leads: 'own', procedures: 'view', attendance: 'own', orders: 'view',
+  },
+  hr: {
+    rosters: 'full', approve: 'full', tasks: 'full', hr: 'full', attendance: 'full', procedures: 'view', audit: 'view', calendar: 'view',
+  },
+};
+for (const [role, caps] of Object.entries(NEW_ROLES)) for (const [cap, lvl] of Object.entries(caps)) if (M[cap]) M[cap][role] = lvl;
 
 export const access = (role, cap) => M[cap]?.[role] ?? 'none';
 export const can = (role, cap) => access(role, cap) !== 'none';
